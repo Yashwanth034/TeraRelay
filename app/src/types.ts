@@ -272,19 +272,6 @@ export interface MasterVariant {
     playlist_path: string;
 }
 
-export interface CacheEntry {
-    file_key: string;
-    quality: string;
-    size_bytes: number;
-    playlist_exists: boolean;
-}
-
-export interface DetailedCacheInfo {
-    entries: CacheEntry[];
-    total_bytes: number;
-    max_bytes: number;
-}
-
 export type TranscodeJobPhase = 'idle' | 'preparing' | 'caching' | 'transcoding' | 'ready' | 'failed';
 
 // ── Rust command return types ────────────────────────────────────────

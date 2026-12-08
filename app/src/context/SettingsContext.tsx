@@ -56,7 +56,6 @@ export interface Settings {
     mobileFeedbackEnabled: boolean;
 
     // ── Transcode cache ─────────────────────────────────────
-    transcodeCacheMaxGb: number;     // 1–50 GB, default 5
 }
 
 const defaultSettings: Settings = {
@@ -106,7 +105,6 @@ const defaultSettings: Settings = {
     linuxRenderingFix: true,
     mobileFeedbackEnabled: false,
 
-    transcodeCacheMaxGb: 5,
 };
 
 interface SettingsContextType {

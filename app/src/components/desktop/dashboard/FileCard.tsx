@@ -5,7 +5,6 @@ import { createDragGhost, displayFileName, isVideoFile } from '../../../utils';
 import { getPremiumFileMeta, getPremiumFileTitle } from '../../../filePresentation';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 import { useVideoMetadata } from '../../../hooks/useVideoMetadata';
-import { useCachedVariants } from '../../../hooks/useCachedVariants';
 import { VideoMetaBadge } from '../../shared/VideoMetaBadge';
 
 interface FileCardProps {
@@ -53,12 +52,6 @@ export function FileCard({
         file.folder_id ?? null,
         file.name,
     );
-    const { data: cachedVariants } = useCachedVariants(
-        file.id,
-        file.folder_id ?? null,
-        file.name,
-    );
-    const cachedQualities = (cachedVariants || []).filter(v => v.available).map(v => v.quality);
     const premiumTitle = getPremiumFileTitle(file);
     const premiumMeta = getPremiumFileMeta(file);
 
@@ -231,12 +224,6 @@ export function FileCard({
 
                     <div className="mt-1 flex min-h-[16px] items-center gap-1.5 overflow-hidden">
                         <VideoMetaBadge metadata={videoMeta} isLoading={videoMetaLoading} />
-                        {cachedQualities.map(quality => (
-                            <span key={quality} className="tr-library-quality">
-                                <Check className="h-2.5 w-2.5" />
-                                {quality}
-                            </span>
-                        ))}
                     </div>
                 </div>
             </div>

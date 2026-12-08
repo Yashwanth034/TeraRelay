@@ -603,6 +603,18 @@ function createExternalVideoDialogHarness() {
   };
 }
 
+test('desktop video routing keeps external players and removes embedded HLS cache UI', () => {
+  const settings = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/SettingsModal.tsx'), 'utf8');
+  const card = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/FileCard.tsx'), 'utf8');
+  const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'app/package.json'), 'utf8'));
+  assert.doesNotMatch(settings, /Temporary streaming storage|cmd_get_transcode_cache_info|cmd_clear_streaming_cache|cmd_get_detailed_transcode_cache|cmd_clear_transcode_cache|transcodeCacheMaxGb/);
+  assert.doesNotMatch(card, /useCachedVariants|cachedQualities/);
+  assert.match(card, /useVideoMetadata/);
+  assert.match(card, /VideoMetaBadge/);
+  assert.equal(packageJson.dependencies?.['hls.js'], undefined);
+  assert.equal(packageJson.dependencies?.mp4box, undefined);
+});
+
 test('current video preview routes split MKV files to the external player chooser', () => {
   const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/DesktopDashboard.tsx'), 'utf8');
   assert.ok(source.includes("import { ExternalVideoPlayerDialog } from './dashboard/ExternalVideoPlayerDialog'"));

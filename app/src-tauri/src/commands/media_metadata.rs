@@ -1526,7 +1526,7 @@ fn write_cache_bytes(cache_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), S
         return Err(format!("Could not finalize the poster cache: {error}"));
     }
     let should_prune = ARTWORK_CACHE_WRITTEN_BYTES
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
             let total = pending.saturating_add(bytes.len() as u64);
             Some(if total >= ARTWORK_CACHE_PRUNE_INTERVAL_BYTES {
                 total - ARTWORK_CACHE_PRUNE_INTERVAL_BYTES

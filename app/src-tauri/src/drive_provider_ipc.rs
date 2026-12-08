@@ -191,7 +191,7 @@ impl Drop for ActiveClientGuard {
 
 fn try_reserve_client(active: &AtomicUsize) -> bool {
     active
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
             (current < MAX_CONCURRENT_CLIENTS).then_some(current + 1)
         })
         .is_ok()

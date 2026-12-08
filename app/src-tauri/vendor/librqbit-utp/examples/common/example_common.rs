@@ -44,7 +44,7 @@ pub async fn bench_receiver(mut stream: impl AsyncRead + Unpin) -> anyhow::Resul
                     && prev != 0
                 {
                     let total = TOTAL_BYTES
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |_| Some(0))
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |_| Some(0))
                         .unwrap();
                     let elapsed = diff as f64 / 1000.;
                     let speed = (total as f64) / (1024.0 * 1024.0) / elapsed;

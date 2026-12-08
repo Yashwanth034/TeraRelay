@@ -2,6 +2,7 @@
 """Resolve the app's exact Linux host dependency artifacts for native fixtures."""
 from pathlib import Path
 import json
+import os
 import subprocess
 
 
@@ -23,9 +24,34 @@ def load_linux_rust_dependencies(cargo_root: Path, names: list[str]):
     )
     metadata_json = json.loads(metadata.stdout)
     target = Path(metadata_json["target_directory"])
-    deps = target / "debug" / "deps"
-    if not deps.is_dir():
-        raise RuntimeError(f"Compile Linux Rust test dependencies first (missing {deps})")
+    rustc = subprocess.run(
+        ["rustc", "-vV"], capture_output=True, check=True, text=True
+    )
+    host = next(
+        (line.partition(": ")[2] for line in rustc.stdout.splitlines() if line.startswith("host: ")),
+        None,
+    )
+    if not host:
+        raise RuntimeError("Could not determine the rustc host target triple")
+
+    # Cargo writes to target/debug/deps normally, or to
+    # target/<triple>/debug/deps when an explicit build target is configured.
+    # Search only the configured/host Linux target, never Android or other
+    # cross-target artifacts that may share this workspace's target directory.
+    triples = []
+    configured_target = os.environ.get("CARGO_BUILD_TARGET")
+    if configured_target:
+        triples.append(configured_target)
+    if host not in triples:
+        triples.append(host)
+    candidates = [target / triple / "debug" / "deps" for triple in triples]
+    candidates.append(target / "debug" / "deps")
+    deps = next((path for path in candidates if path.is_dir()), None)
+    if deps is None:
+        checked = ", ".join(str(path) for path in candidates)
+        raise RuntimeError(
+            f"Compile Linux Rust test dependencies first; checked Cargo host paths: {checked}"
+        )
 
     packages = {package["id"]: package for package in metadata_json["packages"]}
     root_node = next(

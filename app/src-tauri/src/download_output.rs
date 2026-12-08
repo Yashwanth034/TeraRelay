@@ -90,6 +90,7 @@ async fn reclaim_crashed_stages(parent: &Path, prefix: &str) -> Result<(), Strin
 struct ResumeHeader {
     version: u32,
     binding: String,
+    remote_identity: String,
     original: Option<DestinationStamp>,
 }
 
@@ -205,6 +206,20 @@ fn install_resume_database(
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("Cannot sync download journal: {e}"))?;
         // hard_link publishes atomically and refuses to replace foreign state.
+        // Android's scoped-storage FUSE filesystem rejects hard links, so use
+        // a guarded rename there while still refusing to replace journal state.
+        #[cfg(target_os = "android")]
+        {
+            if regular_private_file(journal_path)? {
+                return Err(
+                    "Download resume journal already exists; retry with a unique transfer."
+                        .to_string(),
+                );
+            }
+            std::fs::rename(&temp, journal_path)
+                .map_err(|e| format!("Cannot publish download journal: {e}"))?;
+        }
+        #[cfg(not(target_os = "android"))]
         std::fs::hard_link(&temp, journal_path)
             .map_err(|e| format!("Cannot publish download journal: {e}"))?;
         #[cfg(unix)]
@@ -224,6 +239,7 @@ fn open_resume_journal(
     journal_path: PathBuf,
     lease_path: PathBuf,
     binding: String,
+    remote_identity: String,
     original: Option<DestinationStamp>,
 ) -> Result<ResumeJournal, String> {
     regular_private_file(&lease_path)?;
@@ -241,6 +257,7 @@ fn open_resume_journal(
         let header = serde_json::to_string(&ResumeHeader {
             version: 1,
             binding: binding.clone(),
+            remote_identity: remote_identity.clone(),
             original: original.clone(),
         })
         .map_err(|e| e.to_string())?
@@ -276,7 +293,10 @@ fn open_resume_journal(
             &statement.read::<String, _>(0).map_err(journal_error)?,
         )
         .map_err(|_| "Download resume journal has an invalid ownership header".to_string())?;
-        if header.version != 1 || header.binding != binding {
+        if header.version != 1
+            || header.binding != binding
+            || header.remote_identity != remote_identity
+        {
             return Err(
                 "Download resume journal belongs to another remote source or transfer".to_string(),
             );
@@ -463,9 +483,11 @@ impl DownloadOutput {
             .ok_or_else(|| "Invalid download destination filename".to_string())?;
         let destination = parent.join(name);
         let original = destination_stamp(&destination).await?;
-        let identity =
-            serde_json::to_vec(&(destination.to_string_lossy(), transfer_id, remote_identity))
-                .map_err(|e| e.to_string())?;
+        // The filename binding must be derivable from data the UI owns so a
+        // dismissed transfer can delete its own partials. The remote identity
+        // is still recorded in the journal and validated before any reuse.
+        let identity = serde_json::to_vec(&(destination.to_string_lossy(), transfer_id))
+            .map_err(|e| e.to_string())?;
         let binding = format!("{:x}", Sha256::digest(&identity));
         let prefix = format!(".terarelay-resume-{binding}");
         let staging = parent.join(format!("{prefix}.part"));
@@ -473,12 +495,14 @@ impl DownloadOutput {
         let lease_path = parent.join(format!("{prefix}.lock.sqlite"));
         let stage_copy = staging.clone();
         let original_copy = original.clone();
+        let identity_copy = remote_identity;
         let resume = tokio::task::spawn_blocking(move || {
             open_resume_journal(
                 &stage_copy,
                 journal_path,
                 lease_path,
                 binding,
+                identity_copy,
                 original_copy,
             )
         })
@@ -517,7 +541,8 @@ impl DownloadOutput {
         .map_err(|e| format!("Download disk write task failed: {e}"))?
     }
 
-    /// Only exact previously confirmed regions may be skipped.
+    /// A chunk is already present when it is fully contained by any confirmed
+    /// region, including a region that was committed as a larger batch.
     pub fn is_region_confirmed(&self, offset: u64, len: u64) -> bool {
         let Ok((start, end)) = region_bounds(offset, len) else {
             return false;
@@ -528,13 +553,23 @@ impl DownloadOutput {
         let Ok(database) = resume.database.lock() else {
             return false;
         };
-        let Ok(mut statement) =
-            database.prepare(format!("SELECT end FROM regions WHERE start={start}"))
-        else {
+        let Ok(mut statement) = database.prepare(format!(
+            "SELECT start,end FROM regions WHERE start<{end} AND end>{start}"
+        )) else {
             return false;
         };
-        statement.next().ok() == Some(sqlite::State::Row)
-            && statement.read::<i64, _>(0).ok() == Some(end)
+        while statement.next().ok() == Some(sqlite::State::Row) {
+            let Ok(existing_start) = statement.read::<i64, _>(0) else {
+                continue;
+            };
+            let Ok(existing_end) = statement.read::<i64, _>(1) else {
+                continue;
+            };
+            if existing_start <= start && existing_end >= end {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn confirmed_bytes(&self) -> u64 {
@@ -635,7 +670,24 @@ impl DownloadOutput {
         drop(file);
         if no_overwrite {
             // A sibling hard link atomically publishes the complete file
-            // only if the destination is still free.
+            // only if the destination is still free. Android scoped storage
+            // rejects hard links, so check first and rename on that platform.
+            #[cfg(target_os = "android")]
+            {
+                match tokio::fs::symlink_metadata(&self.destination).await {
+                    Ok(_) => return Err(DESTINATION_EXISTS.to_string()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Cannot inspect bulk download destination: {error}"))
+                    }
+                }
+                tokio::fs::rename(staging, &self.destination)
+                    .await
+                    .map_err(|error| {
+                        format!("Cannot publish bulk download without overwriting: {error}")
+                    })?;
+            }
+            #[cfg(not(target_os = "android"))]
             tokio::fs::hard_link(staging, &self.destination)
                 .await
                 .map_err(|error| {
@@ -773,6 +825,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_skips_chunks_inside_a_larger_confirmed_region() {
+        let dir = scratch();
+        let destination = dir.join("contained-resume.bin");
+        std::fs::write(&destination, b"0123456789abcdef").unwrap();
+        let output = DownloadOutput::create_resumable(
+            destination.to_str().unwrap(),
+            "contained-resume",
+            "document:contained:size:16:dc:2".into(),
+        )
+        .await
+        .unwrap();
+        let stage = output.path().to_owned();
+        std::fs::write(&stage, b"0123456789abcdef").unwrap();
+        output.confirm_region(0, 8).await.unwrap();
+        assert!(output.is_region_confirmed(2, 4));
+        assert!(output.is_region_confirmed(4, 4));
+        assert!(!output.is_region_confirmed(6, 4));
+        drop(output);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn resumable_rechecks_saved_bytes_and_keeps_other_source_separate() {
         let dir = scratch();
         let destination = dir.join("resume.bin");
@@ -810,7 +884,7 @@ mod tests {
         drop(output);
         let other = DownloadOutput::create_resumable(
             destination.to_str().unwrap(),
-            "resume",
+            "resume-other",
             "source-two".into(),
         )
         .await

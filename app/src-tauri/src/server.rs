@@ -1,5 +1,5 @@
 #[path = "logical_stream.rs"]
-mod logical_stream;
+pub(crate) mod logical_stream;
 
 use crate::commands::utils::resolve_peer;
 use crate::commands::TelegramState;
@@ -8,8 +8,10 @@ use actix_cors::Cors;
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
 use grammers_client::types::Media;
 
+use std::collections::HashMap;
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 /// Holds the per-session streaming token for Actix validation
 pub struct StreamTokenData {
@@ -19,6 +21,11 @@ pub struct StreamTokenData {
 #[derive(serde::Deserialize)]
 struct StreamQuery {
     token: Option<String>,
+    #[serde(rename = "cacheKey")]
+    cache_key: Option<String>,
+    #[serde(rename = "expectedSize")]
+    expected_size: Option<u64>,
+    native: Option<bool>,
 }
 
 #[get("/subtitle/{file_key}/{stream_index}.vtt")]
@@ -104,7 +111,7 @@ pub fn parse_range_header(header_val: &str, total_size: u64) -> Option<(u64, u64
 
 #[cfg(test)]
 mod range_tests {
-    use super::parse_range_header;
+    use super::{parse_range_header, StreamQuery};
 
     #[test]
     fn parses_closed_range() {
@@ -201,7 +208,7 @@ mod range_tests {
             .rsplit_once("fn build_logical_stream_response(")
             .unwrap()
             .1
-            .split_once("logical_stream::range_response(")
+            .split_once("logical_stream::range_response_with_fmp4_duration(")
             .unwrap()
             .0;
         for section in [shared, parts, video] {
@@ -242,6 +249,154 @@ mod range_tests {
             route.contains("checked_cdn_seek_chunk_index(cdn_aligned_start)")
                 && !route.contains("(cdn_aligned_start / CHUNK_SIZE as u64) as i32"),
             "direct HTTP range streaming must use checked Telegram chunk indices"
+        );
+    }
+
+    #[test]
+    fn stream_cors_exposes_range_headers_to_webview() {
+        let source = include_str!("server.rs");
+        let cors = source
+            .rsplit_once("let cors = Cors::default()")
+            .unwrap()
+            .1
+            .split_once("App::new()")
+            .unwrap()
+            .0;
+        assert!(
+            cors.contains("expose_headers") && cors.contains("Content-Range"),
+            "the WebView must be able to read Content-Range on authenticated media responses"
+        );
+        assert!(
+            cors.contains("Accept-Ranges"),
+            "the WebView must be able to read Accept-Ranges before issuing seeks"
+        );
+    }
+
+    #[test]
+    fn stream_native_hint_must_use_a_serde_boolean_literal() {
+        let valid = actix_web::web::Query::<StreamQuery>::from_query("token=test&native=true")
+            .expect("native=true is valid for Option<bool>");
+        assert_eq!(valid.0.native, Some(true));
+        assert!(
+            actix_web::web::Query::<StreamQuery>::from_query("token=test&native=1").is_err(),
+            "native=1 must be rejected by the query extractor; callers must send native=true"
+        );
+    }
+
+    #[test]
+    fn every_player_uses_the_bounded_shared_telegram_fetch() {
+        let source = include_str!("server.rs");
+        let builder = source
+            .rsplit_once("async fn build_logical_stream_response(")
+            .unwrap()
+            .1
+            .split_once("#[actix_web::head")
+            .unwrap()
+            .0;
+        let helper = source
+            .rsplit_once("async fn fetch_stream_piece(")
+            .unwrap()
+            .1
+            .split_once("async fn fill_cache_window(")
+            .unwrap()
+            .0;
+        let permit_acquirer = source
+            .rsplit_once("async fn acquire_stream_permit()")
+            .unwrap()
+            .1
+            .split_once("/// Prefetch only when there is spare capacity")
+            .unwrap()
+            .0;
+
+        assert!(
+            !builder.contains("build_native_logical_stream_response"),
+            "native players must not bypass the bounded fetch path"
+        );
+        assert!(
+            builder.contains("fetch_stream_piece("),
+            "VLC/mpv and the WebView must share the same bounded Telegram fetch"
+        );
+        assert!(
+            helper.contains("acquire_stream_permit().await?")
+                && helper.contains("try_acquire_prefetch_permit()")
+                && permit_acquirer.contains("stream_download_permits()"),
+            "every getFile call must share one bounded permit pool so playback cannot trip FLOOD_WAIT"
+        );
+        assert!(
+            helper.contains("STREAM_DOWNLOAD_ATTEMPTS"),
+            "a transient transport failure must retry instead of closing the player"
+        );
+    }
+
+    #[test]
+    fn stream_response_carries_full_fmp4_duration_to_webview() {
+        let source = include_str!("server.rs");
+        let builder = source
+            .rsplit_once("fn build_logical_stream_response(")
+            .unwrap()
+            .1
+            .split_once("#[get(\"/stream")
+            .unwrap()
+            .0;
+        let route = source.rsplit_once("async fn stream_media(").unwrap().1;
+        assert!(
+            route.contains("document.duration()"),
+            "the authenticated stream must use Telegram's full document duration"
+        );
+        assert!(
+            builder.contains("range_response_with_fmp4_duration("),
+            "the stream response must patch fragmented MP4 duration metadata"
+        );
+    }
+
+    #[test]
+    fn stream_response_probes_tail_index_for_full_duration() {
+        let source = include_str!("server.rs");
+        let builder = source
+            .rsplit_once("fn build_logical_stream_response(")
+            .unwrap()
+            .1
+            .split_once("#[get(\"/stream")
+            .unwrap()
+            .0;
+        let helper = source
+            .rsplit_once("async fn probe_fragmented_mp4_duration(")
+            .unwrap()
+            .1
+            .split_once("async fn build_logical_stream_response(")
+            .unwrap()
+            .0;
+        assert!(
+            helper.contains("fmp4_duration_from_index("),
+            "Telegram's document duration is absent for fragmented uploads; read the tail index"
+        );
+        assert!(
+            helper.contains("TAIL_INDEX_WINDOW"),
+            "the tail probe must stay bounded so cold playback does not wait for a full download"
+        );
+        assert!(
+            helper.contains("tail_part_ranges("),
+            "stacked videos must read the tail index from the final part, not the first"
+        );
+        assert!(
+            builder.contains("probe_fragmented_mp4_duration("),
+            "the stream response must use the tail index before sending fMP4 headers"
+        );
+    }
+
+    #[test]
+    fn fragmented_duration_probe_result_is_reused_for_later_ranges() {
+        let key = "test-fragmented-duration-cache-key";
+        assert_eq!(super::cached_fmp4_duration(key), None);
+        super::remember_fmp4_duration(key, Some(9713.375));
+        assert_eq!(super::cached_fmp4_duration(key), Some(Some(9713.375)));
+
+        let miss = "test-regular-mp4-no-tail-index";
+        super::remember_fmp4_duration(miss, None);
+        assert_eq!(
+            super::cached_fmp4_duration(miss),
+            Some(None),
+            "a failed tail probe must not be repeated for every range request"
         );
     }
 
@@ -543,14 +698,117 @@ pub fn build_media_response(
     for (key, val) in &extras.extra_headers {
         resp.insert_header((*key, val.clone()));
     }
+    if *req.method() == actix_web::http::Method::HEAD {
+        return resp.finish();
+    }
     // Keep caller-specific download/share headers intact. The authenticated
     // /stream path applies its bounded private cache policy separately.
     resp.streaming(stream)
 }
 
+type StreamMediaKey = (bool, i64, i32);
+
 struct LogicalStreamMedia {
     parts: Vec<Media>,
     mime: String,
+    key: StreamMediaKey,
+}
+
+struct CachedStreamMedia {
+    parts: Vec<Media>,
+    mime: String,
+    created: std::time::Instant,
+}
+
+const STREAM_MEDIA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn stream_media_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<StreamMediaKey, CachedStreamMedia>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<StreamMediaKey, CachedStreamMedia>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn stream_parts_total(parts: &[Media]) -> Option<u64> {
+    parts.iter().try_fold(0u64, |sum, part| match part {
+        Media::Document(document) => u64::try_from(document.size())
+            .ok()
+            .and_then(|size| sum.checked_add(size)),
+        _ => Some(sum),
+    })
+}
+
+/// Resolving media requires a Telegram API round trip. Video players open
+/// several range connections (probe, tail index, seeks) and doing that work per
+/// request repeatedly trips FLOOD_WAIT, stalling playback for tens of seconds.
+/// Cache the resolved document handles so only the first request after a
+/// restart pays for metadata resolution.
+fn cached_stream_media(
+    key: StreamMediaKey,
+    expected: Option<(usize, u64)>,
+) -> Option<(Vec<Media>, String)> {
+    let mut cache = stream_media_cache().lock().ok()?;
+    cache.retain(|_, entry| entry.created.elapsed() < STREAM_MEDIA_CACHE_TTL);
+    let entry = cache.get(&key)?;
+    if let Some((part_count, total_size)) = expected {
+        if entry.parts.len() != part_count || stream_parts_total(&entry.parts)? != total_size {
+            return None;
+        }
+    }
+    Some((entry.parts.clone(), entry.mime.clone()))
+}
+
+fn remember_stream_media(media: &LogicalStreamMedia) {
+    if let Ok(mut cache) = stream_media_cache().lock() {
+        if cache.len() >= 32 && !cache.contains_key(&media.key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            media.key,
+            CachedStreamMedia {
+                parts: media.parts.clone(),
+                mime: media.mime.clone(),
+                created: std::time::Instant::now(),
+            },
+        );
+    }
+}
+
+pub(crate) fn invalidate_stream_media(key: StreamMediaKey) {
+    if let Ok(mut cache) = stream_media_cache().lock() {
+        cache.remove(&key);
+    }
+}
+
+fn stream_resolve_locks() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<StreamMediaKey, std::sync::Arc<tokio::sync::Mutex<()>>>,
+> {
+    static LOCKS: std::sync::OnceLock<
+        tokio::sync::Mutex<
+            std::collections::HashMap<StreamMediaKey, std::sync::Arc<tokio::sync::Mutex<()>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+/// Concurrent range requests for the same video must wait for a single resolve
+/// instead of each issuing its own `messages.getMessages` call.
+async fn lock_stream_media(key: StreamMediaKey) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = stream_resolve_locks().lock().await;
+        if locks.len() > 64 {
+            locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
+        locks.entry(key).or_default().clone()
+    };
+    lock.lock_owned().await
 }
 
 async fn resolve_stream_media(
@@ -561,6 +819,12 @@ async fn resolve_stream_media(
     folder_id: Option<i64>,
     message_id: i32,
 ) -> Result<LogicalStreamMedia, String> {
+    // Peer kind and ID keep channels and each Saved Messages account distinct.
+    let peer_key = match peer {
+        grammers_client::types::Peer::Channel(channel) => (true, channel.raw.id, message_id),
+        grammers_client::types::Peer::User(user) => (false, user.raw.id(), message_id),
+        _ => return Err("Unsupported streaming peer".to_string()),
+    };
     let manifest = if let Some(backing_id) = folder_id {
         let conn = db.lock().map_err(|_| "DB poisoned".to_string())?;
         match crate::commands::logical_channels::logical_channel_id_for_backing(&conn, backing_id)?
@@ -575,12 +839,24 @@ async fn resolve_stream_media(
     } else {
         None
     };
-    // Peer kind and ID keep channels and each Saved Messages account distinct.
-    let peer_key = match peer {
-        grammers_client::types::Peer::Channel(channel) => (true, channel.raw.id, message_id),
-        grammers_client::types::Peer::User(user) => (false, user.raw.id(), message_id),
-        _ => return Err("Unsupported streaming peer".to_string()),
-    };
+    let expected = manifest
+        .as_ref()
+        .map(|manifest| (manifest.chunks.len(), manifest.total_size));
+    if let Some((parts, mime)) = cached_stream_media(peer_key, expected) {
+        return Ok(LogicalStreamMedia {
+            parts,
+            mime,
+            key: peer_key,
+        });
+    }
+    let resolve_guard = lock_stream_media(peer_key).await;
+    if let Some((parts, mime)) = cached_stream_media(peer_key, expected) {
+        return Ok(LogicalStreamMedia {
+            parts,
+            mime,
+            key: peer_key,
+        });
+    }
     let cached = if manifest.is_none() {
         cache.get(peer_key)
     } else {
@@ -672,6 +948,7 @@ async fn resolve_stream_media(
             cache.invalidate(peer_key);
             // One fresh resolution handles renamed/replaced parts without
             // leaving the browser stuck with stale part IDs.
+            drop(resolve_guard);
             return Box::pin(resolve_stream_media(
                 client, peer, db, cache, folder_id, message_id,
             ))
@@ -692,13 +969,329 @@ async fn resolve_stream_media(
                 .and_then(|name| mime_guess::from_path(name).first_raw().map(str::to_string))
         })
         .unwrap_or_else(|| mime_type_from_media(&parts[0]));
-    Ok(LogicalStreamMedia { parts, mime })
+    let media = LogicalStreamMedia {
+        parts,
+        mime,
+        key: peer_key,
+    };
+    remember_stream_media(&media);
+    drop(resolve_guard);
+    Ok(media)
 }
 
-fn build_logical_stream_response(
+const TAIL_INDEX_WINDOW: u64 = 8 * 1024 * 1024;
+const TAIL_INDEX_CHUNK_SIZE: i32 = 512 * 1024;
+static FMP4_DURATION_CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<f64>>>> =
+    OnceLock::new();
+
+/// `Some(None)` means "already probed and this file has no usable index"; it
+/// must be remembered too, or every later range request would re-read 8 MiB.
+fn cached_fmp4_duration(key: &str) -> Option<Option<f64>> {
+    FMP4_DURATION_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .get(key)
+        .copied()
+}
+
+fn remember_fmp4_duration(key: &str, duration_secs: Option<f64>) {
+    if let Ok(mut cache) = FMP4_DURATION_CACHE.get_or_init(Default::default).lock() {
+        cache.insert(key.to_string(), duration_secs);
+    }
+}
+
+async fn probe_fragmented_mp4_duration(
+    client: &grammers_client::Client,
+    media: &LogicalStreamMedia,
+    sizes: &[u64],
+) -> Option<f64> {
+    use futures::StreamExt;
+    if media.parts.is_empty()
+        || !media
+            .parts
+            .iter()
+            .all(|part| matches!(part, Media::Document(_)))
+    {
+        return None;
+    }
+    let total = sizes
+        .iter()
+        .try_fold(0u64, |sum, size| sum.checked_add(*size))?;
+    if total == 0 {
+        return None;
+    }
+    // Most MP4 uploads are regular files whose leading moov already carries the
+    // real duration. Read a small prefix first; only fragmented files need the
+    // 8 MiB tail index.
+    if let Some(Media::Document(document)) = media.parts.first() {
+        const HEAD_PROBE: u64 = 512 * 1024;
+        let mut head = Vec::new();
+        let mut download = client.iter_download(document).chunk_size(HEAD_PROBE as i32);
+        while (head.len() as u64) < HEAD_PROBE.min(sizes.first().copied().unwrap_or(HEAD_PROBE)) {
+            match download.next().await {
+                Ok(Some(bytes)) => head.extend_from_slice(&bytes),
+                _ => break,
+            }
+        }
+        if let Some(seconds) = logical_stream::mp4_duration_from_moov(&head) {
+            return Some(seconds);
+        }
+    }
+    let start = total.saturating_sub(TAIL_INDEX_WINDOW);
+    let length = total - start;
+    let chunk_size = TAIL_INDEX_CHUNK_SIZE as u64;
+    let ranges = logical_stream::tail_part_ranges(sizes, start, length)?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    for range in ranges {
+        let skip_chunks = match i32::try_from(range.start / chunk_size) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let download = client
+            .iter_download(&media.parts[range.index])
+            .chunk_size(TAIL_INDEX_CHUNK_SIZE)
+            .skip_chunks(skip_chunks);
+        let source = futures::stream::unfold(Some(download), |download| async move {
+            let mut download = download?;
+            match download.next().await {
+                Ok(Some(bytes)) => Some((Ok(bytes), Some(download))),
+                Ok(None) => None,
+                Err(error) => Some((Err(error), None)),
+            }
+        });
+        let bounded =
+            logical_stream::bounded_chunks(source, range.start % chunk_size, Some(range.length));
+        futures::pin_mut!(bounded);
+        while let Some(chunk) = bounded.next().await {
+            match chunk {
+                Ok(chunk) => bytes.extend_from_slice(&chunk),
+                Err(_) => return None,
+            }
+        }
+    }
+    logical_stream::fmp4_duration_from_index(&bytes)
+}
+
+/// Telegram treats a burst of parallel `getFile` calls as abuse; the resulting
+/// FLOOD_WAIT stalls every player sharing the session. One process-wide permit
+/// pool bounds playback fetches across all concurrent range requests.
+fn stream_download_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(STREAM_DOWNLOAD_CONCURRENCY))
+    })
+}
+
+/// Reserve permits for user-facing range reads.
+async fn acquire_stream_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    stream_download_permits()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Playback download limiter closed".to_string())
+}
+
+/// Prefetch only when there is spare capacity so it never starves an active
+/// range request (which would make seeks feel stuck).
+fn try_acquire_prefetch_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let sem = stream_download_permits();
+    if sem.available_permits() < 2 {
+        return None;
+    }
+    sem.clone().try_acquire_owned().ok()
+}
+
+/// Live playback responses. Background Telegram scans check this so a movie
+/// does not compete with manifest discovery for the same account session.
+static ACTIVE_PLAYBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn playback_active() -> bool {
+    ACTIVE_PLAYBACKS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+struct ActivePlayback;
+
+impl ActivePlayback {
+    fn begin() -> Self {
+        ACTIVE_PLAYBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActivePlayback {
+    fn drop(&mut self) {
+        ACTIVE_PLAYBACKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+const STREAM_CHUNK_SIZE: u64 = 524_288;
+const STREAM_DOWNLOAD_ATTEMPTS: u32 = 3;
+// Bounded global concurrency: enough to keep a fast link busy, low enough to
+// avoid Telegram FLOOD_WAIT (which stalls playback for tens of seconds).
+// Multiple VLC range connections share this pool.
+const STREAM_DOWNLOAD_CONCURRENCY: usize = 2;
+const PARALLEL_STREAM_CHUNKS: usize = STREAM_DOWNLOAD_CONCURRENCY;
+const PARALLEL_CACHE_CHUNKS: usize = STREAM_DOWNLOAD_CONCURRENCY;
+const MAX_CACHED_READ: u64 = 4 * 1024 * 1024;
+const STREAM_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn stream_error(message: impl Into<String>) -> actix_web::Error {
+    actix_web::error::ErrorBadGateway(message.into())
+}
+
+#[derive(Clone, Copy)]
+enum StreamPriority {
+    Foreground,
+    Prefetch,
+}
+
+/// Fetch one Telegram-aligned piece in order, retrying transient transport
+/// failures instead of terminating the HTTP body (which closes the player).
+async fn fetch_stream_piece(
+    client: &grammers_client::Client,
+    part: &Media,
+    piece_start: u64,
+    piece_len: u64,
+    priority: StreamPriority,
+) -> Result<Vec<u8>, String> {
+    let chunk_index = i32::try_from(piece_start / STREAM_CHUNK_SIZE)
+        .map_err(|_| "Video offset is too large".to_string())?;
+    let mut last_error: Option<String> = None;
+    for attempt in 1..=STREAM_DOWNLOAD_ATTEMPTS {
+        let permit = match priority {
+            StreamPriority::Foreground => acquire_stream_permit().await?,
+            StreamPriority::Prefetch => match try_acquire_prefetch_permit() {
+                Some(permit) => permit,
+                None => return Err("prefetch yielded to active playback".to_string()),
+            },
+        };
+        let mut download = client
+            .iter_download(part)
+            .chunk_size(STREAM_CHUNK_SIZE as i32)
+            .skip_chunks(chunk_index);
+        let mut skip = piece_start % STREAM_CHUNK_SIZE;
+        let mut remaining = piece_len;
+        let mut data = Vec::with_capacity(piece_len as usize);
+        let mut failed: Option<String> = None;
+        while remaining > 0 {
+            // Telegram can stall a download indefinitely (FLOOD_WAIT retries,
+            // dead sockets). Never let one piece hold a stream task forever:
+            // a bounded wait retries, then ends the response so the player can
+            // reconnect and the permit is released.
+            let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, download.next()).await;
+            match chunk {
+                Ok(Ok(Some(bytes))) => {
+                    let leading = skip.min(bytes.len() as u64) as usize;
+                    skip -= leading as u64;
+                    let available = bytes.len() - leading;
+                    let take = remaining.min(available as u64) as usize;
+                    data.extend_from_slice(&bytes[leading..leading + take]);
+                    remaining -= take as u64;
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    failed = Some(error.to_string());
+                    break;
+                }
+                Err(_) => {
+                    failed = Some("Telegram download timed out".to_string());
+                    break;
+                }
+            }
+        }
+        drop(permit);
+        if failed.is_none() && data.len() as u64 == piece_len {
+            return Ok(data);
+        }
+        last_error = Some(
+            failed.unwrap_or_else(|| "Media part ended before the requested range".to_string()),
+        );
+        if attempt < STREAM_DOWNLOAD_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
+        }
+    }
+    Err(last_error.expect("at least one download attempt runs"))
+}
+
+async fn fill_cache_window(
+    cache: Arc<logical_stream::StreamDiskCache>,
+    client: grammers_client::Client,
+    parts: Vec<Media>,
+    sizes: Vec<u64>,
+    bases: Vec<u64>,
+    start: u64,
+    end: u64,
+) -> Result<(), String> {
+    use futures::StreamExt;
+    let mut cursor = start;
+    while cursor < end {
+        let cached = cache.cached_prefix(cursor, end - cursor).await;
+        if cached > 0 {
+            cursor += cached;
+            continue;
+        }
+        let ranges = logical_stream::part_ranges(&sizes, cursor, end - 1)
+            .ok_or_else(|| "Playback prefetch offset is too large".to_string())?;
+        let mut pieces: Vec<(usize, u64, u64, u64)> = Vec::new();
+        for fetch in ranges {
+            let part_base = bases[fetch.index];
+            for (piece_start, piece_len) in
+                logical_stream::split_aligned_ranges(fetch.start, fetch.length, STREAM_CHUNK_SIZE)
+            {
+                pieces.push((fetch.index, part_base + piece_start, piece_start, piece_len));
+            }
+        }
+        let mut pending = futures::stream::FuturesOrdered::new();
+        let mut next_piece = 0usize;
+        let mut advanced = false;
+        loop {
+            while pending.len() < PARALLEL_CACHE_CHUNKS && next_piece < pieces.len() {
+                let (part_index, global_start, piece_start, piece_len) = pieces[next_piece];
+                next_piece += 1;
+                let piece_client = client.clone();
+                let piece_part = parts[part_index].clone();
+                pending.push_back(async move {
+                    let bytes = fetch_stream_piece(
+                        &piece_client,
+                        &piece_part,
+                        piece_start,
+                        piece_len,
+                        StreamPriority::Prefetch,
+                    )
+                    .await?;
+                    Ok::<_, String>((global_start, bytes))
+                });
+            }
+            match pending.next().await {
+                Some(Ok((global_start, bytes))) => {
+                    cache
+                        .write(global_start, &bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    cursor = global_start + bytes.len() as u64;
+                    advanced = true;
+                }
+                Some(Err(error)) => return Err(error),
+                None => break,
+            }
+        }
+        if !advanced {
+            return Err("Playback prefetch cache did not advance".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn build_logical_stream_response(
     client: &grammers_client::Client,
     media: LogicalStreamMedia,
     req: &actix_web::HttpRequest,
+    cache: Option<Arc<logical_stream::StreamDiskCache>>,
+    declared_duration_secs: Option<f64>,
+    duration_key: &str,
+    native_player_hint: bool,
 ) -> HttpResponse {
     if media.parts.len() == 1 && !matches!(media.parts[0], Media::Document(_)) {
         return build_media_response(
@@ -728,42 +1321,327 @@ fn build_logical_stream_response(
         Ok(sizes) => sizes,
         Err(message) => return HttpResponse::BadGateway().body(message),
     };
+    let media_key = media.key;
+    let total = sizes
+        .iter()
+        .try_fold(0_u64, |sum, size| sum.checked_add(*size));
+    let total = match total {
+        Some(total) => total,
+        None => return HttpResponse::BadGateway().body("Video size overflow"),
+    };
+    // A cache plan from a stale file listing must never serve offsets against a
+    // different remote version.
+    let cache = cache.filter(|cache| cache.total() == total);
+    let cache_sizes = sizes.clone();
     let client = client.clone();
-    logical_stream::range_response(&sizes, &media.mime, req, move |ranges| {
-        async_stream::stream! {
-            use futures::StreamExt;
-            const CHUNK_SIZE: u64 = 524_288;
-            for range in ranges {
-                let chunk_index = match i32::try_from(range.start / CHUNK_SIZE) {
-                    Ok(index) => index,
-                    Err(_) => {
-                        yield Err(actix_web::error::ErrorBadGateway("Video offset is too large"));
-                        return;
-                    }
-                };
-                let download = client.iter_download(&media.parts[range.index])
-                    .chunk_size(CHUNK_SIZE as i32).skip_chunks(chunk_index);
-                let source = futures::stream::unfold(Some(download), |download| async move {
-                    let mut download = download?;
-                    match download.next().await {
-                        Ok(Some(bytes)) => Some((Ok(bytes), Some(download))),
-                        Ok(None) => None,
-                        Err(error) => Some((Err(error), None)),
-                    }
-                });
-                let bounded = logical_stream::bounded_chunks(source, range.start % CHUNK_SIZE, Some(range.length));
-                futures::pin_mut!(bounded);
-                while let Some(chunk) = bounded.next().await {
-                    let failed = chunk.is_err();
-                    yield chunk;
-                    if failed { return; }
+    let mut part_base = 0_u64;
+    let part_bases: Vec<u64> = sizes
+        .iter()
+        .map(|size| {
+            let base = part_base;
+            part_base = part_base.saturating_add(*size);
+            base
+        })
+        .collect();
+
+    let user_agent = req
+        .headers()
+        .get(actix_web::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    let is_native_player = native_player_hint || logical_stream::is_native_media_player(user_agent);
+    let is_head_request = *req.method() == actix_web::http::Method::HEAD;
+    let duration_secs =
+        if media.mime.starts_with("video/mp4") && !is_native_player && !is_head_request {
+            match cached_fmp4_duration(duration_key) {
+                Some(seconds) => seconds,
+                None => {
+                    let seconds = if logical_stream::should_probe_fmp4_duration(
+                        &media.mime,
+                        declared_duration_secs,
+                        is_head_request,
+                        is_native_player,
+                    ) {
+                        probe_fragmented_mp4_duration(&client, &media, &sizes).await
+                    } else {
+                        declared_duration_secs
+                    };
+                    // Cache the negative result too: a regular MP4 has no `sidx`
+                    // tail index, and re-probing it on every range request stalls
+                    // seeks for tens of seconds.
+                    remember_fmp4_duration(duration_key, seconds);
+                    seconds
                 }
             }
-        }
-    })
+        } else {
+            // MPV/VLC can parse fragmented MP4 directly. Do not buffer or rewrite
+            // their header: let the first Telegram bytes flow to the player at once.
+            None
+        };
+    // For cached playback, cap each range response so VLC issues bounded
+    // requests that complete quickly and can be served from disk on revisit.
+    // Without a cache (cold play) do NOT cap: VLC uses the first response to
+    // probe duration and a small cap makes it issue hundreds of follow-up
+    // ranges that saturate the Telegram request budget and cause FLOOD_WAIT.
+    // Cap cached range responses so the player makes bounded requests that
+    // complete and get committed to disk quickly; uncached (cold) stays uncapped
+    // so the player gets one continuous stream to start playback.
+    let max_range_len = if cache.is_some() {
+        Some(4 * 1024 * 1024)
+    } else {
+        None
+    };
+    logical_stream::range_response_with_fmp4_duration(
+        &sizes,
+        &media.mime,
+        req,
+        max_range_len,
+        duration_secs,
+        move |ranges| {
+            async_stream::stream! {
+                use futures::StreamExt;
+                let _playback = ActivePlayback::begin();
+                const CHUNK_SIZE: u64 = 524_288;
+                const PREFETCH_SIZE: u64 = 1 * 1024 * 1024;
+
+                // Run the actual fetch in a spawned task and drain via channel.
+                // When the player seeks/closes the HTTP connection, this stream is
+                // dropped, the receiver closes, and the producer stops — freeing
+                // Telegram download permits immediately for the new seek.
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<actix_web::web::Bytes, String>>(2);
+                let producer = tokio::spawn(async move {
+                    macro_rules! send {
+                        ($v:expr) => {
+                            if tx.send($v).await.is_err() { return; }
+                        };
+                    }
+
+                    if cache.is_none() {
+                        // Sliding window: as soon as one Telegram window arrives the
+                        // next request starts, so the connection never drains a batch
+                        // and then idles waiting for the slowest piece.
+                        let mut pieces: Vec<(usize, u64, u64)> = Vec::new();
+                        for part_range in &ranges {
+                            let pieces_in_range = logical_stream::split_aligned_ranges(
+                                part_range.start,
+                                part_range.length,
+                                STREAM_CHUNK_SIZE,
+                            );
+                            for (piece_start, piece_len) in pieces_in_range {
+                                pieces.push((part_range.index, piece_start, piece_len));
+                            }
+                        }
+                        let mut pending = futures::stream::FuturesOrdered::new();
+                        let mut next_piece = 0usize;
+                        loop {
+                            while pending.len() < PARALLEL_STREAM_CHUNKS && next_piece < pieces.len() {
+                                let (part_index, piece_start, piece_len) = pieces[next_piece];
+                                next_piece += 1;
+                                let piece_client = client.clone();
+                                let piece_part = media.parts[part_index].clone();
+                                pending.push_back(async move {
+                                    fetch_stream_piece(&piece_client, &piece_part, piece_start, piece_len, StreamPriority::Foreground)
+                                        .await
+                                        .map(actix_web::web::Bytes::from)
+                                });
+                            }
+                            match pending.next().await {
+                                Some(result) => {
+                                    let failed = result.is_err();
+                                    send!(result);
+                                    if failed { return; }
+                                }
+                                None => return,
+                            }
+                        }
+                    }
+
+                    let cache = cache.as_ref().expect("cache branch");
+                    for range in &ranges {
+                        let mut cursor = part_bases[range.index] + range.start;
+                        let requested_end = cursor + range.length;
+                        let range_start = cursor;
+                        while cursor < requested_end {
+                            if tx.is_closed() { return; }
+                            let cached = cache.cached_prefix(cursor, requested_end - cursor).await;
+                            if cached > 0 {
+                                // One bounded read at a time: a fully cached multi-GB
+                                // range must never allocate its whole length at once.
+                                let wanted = cached.min(MAX_CACHED_READ);
+                                match cache.read(cursor, wanted).await {
+                                    Ok(bytes) => {
+                                        cursor += wanted;
+                                        send!(Ok(bytes));
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        log::warn!("stream cache read failed cursor={cursor} cached={wanted}: {error}");
+                                        send!(Err(error.to_string()));
+                                        return;
+                                    }
+                                }
+                            }
+
+                            let batch_end = requested_end
+                                .min(cursor.saturating_add(PARALLEL_CACHE_CHUNKS as u64 * STREAM_CHUNK_SIZE));
+                            let fetch_ranges = match logical_stream::part_ranges(
+                                &cache_sizes,
+                                cursor,
+                                batch_end - 1,
+                            ) {
+                                Some(ranges) => ranges,
+                                None => {
+                                    send!(Err("Video offset is too large".to_string()));
+                                    return;
+                                }
+                            };
+                            let mut pieces: Vec<(usize, u64, u64, u64)> = Vec::new();
+                            for fetch in fetch_ranges {
+                                let part_base = part_bases[fetch.index];
+                                let pieces_in_fetch = logical_stream::split_aligned_ranges(
+                                    fetch.start,
+                                    fetch.length,
+                                    STREAM_CHUNK_SIZE,
+                                );
+                                for (piece_start, piece_len) in pieces_in_fetch {
+                                    pieces.push((fetch.index, part_base + piece_start, piece_start, piece_len));
+                                }
+                            }
+                            let mut pending = futures::stream::FuturesOrdered::new();
+                            let mut next_piece = 0usize;
+                            let mut advanced = false;
+                            loop {
+                                while pending.len() < PARALLEL_CACHE_CHUNKS && next_piece < pieces.len() {
+                                    let (part_index, global_start, piece_start, piece_len) = pieces[next_piece];
+                                    next_piece += 1;
+                                    let piece_client = client.clone();
+                                    let piece_part = media.parts[part_index].clone();
+                                    pending.push_back(async move {
+                                        let bytes = fetch_stream_piece(&piece_client, &piece_part, piece_start, piece_len, StreamPriority::Foreground)
+                                            .await?;
+                                        Ok::<_, String>((global_start, bytes))
+                                    });
+                                }
+                                match pending.next().await {
+                                    Some(Ok((global_start, bytes))) => {
+                                        if tx.is_closed() { return; }
+                                        if let Err(error) = cache.write(global_start, &bytes).await {
+                                            log::warn!("stream cache write failed at={global_start} len={}: {error}", bytes.len());
+                                            send!(Err(error.to_string()));
+                                            return;
+                                        }
+                                        cursor = global_start + bytes.len() as u64;
+                                        advanced = true;
+                                        send!(Ok(actix_web::web::Bytes::from(bytes)));
+                                    }
+                                    Some(Err(error)) => {
+                                        log::warn!("stream telegram download failed at cursor={cursor}: {error}");
+                                        invalidate_stream_media(media_key);
+                                        send!(Err(error.to_string()));
+                                        return;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if !advanced {
+                                log::warn!("stream cache did not advance cursor={cursor} requested_end={requested_end}");
+                                send!(Err("Playback cache did not advance".to_string()));
+                                return;
+                            }
+                        }
+
+                        // Warm the next chunks in the background so subsequent range
+                        // requests (seeks / forward play) hit disk instead of Telegram.
+                        // Only prefetch when the foreground batch finished cleanly and
+                        // the client is still reading (tx not closed).
+                        if !tx.is_closed() {
+                        if let Some((prefetch_start, prefetch_end)) =
+                            logical_stream::prefetch_window(
+                                range_start,
+                                range.length,
+                                CHUNK_SIZE,
+                                PREFETCH_SIZE,
+                                total,
+                            )
+                        {
+                            if cache.claim_prefetch(prefetch_start, prefetch_end).await {
+                                let bg_cache = Arc::clone(cache);
+                                let bg_client = client.clone();
+                                let bg_parts = media.parts.clone();
+                                let bg_sizes = cache_sizes.clone();
+                                let bg_bases = part_bases.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = fill_cache_window(
+                                        bg_cache,
+                                        bg_client,
+                                        bg_parts,
+                                        bg_sizes,
+                                        bg_bases,
+                                        prefetch_start,
+                                        prefetch_end,
+                                    )
+                                    .await
+                                    {
+                                        if error != "prefetch yielded to active playback" {
+                                            log::warn!("Playback cache-ahead failed: {error}");
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        }
+                    }
+                });
+
+                struct AbortOnDrop(tokio::task::JoinHandle<()>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) { self.0.abort(); }
+                }
+                let _guard = AbortOnDrop(producer);
+
+                while let Some(item) = rx.recv().await {
+                    yield item.map_err(stream_error);
+                }
+                // _guard aborts producer on drop (client disconnect/seek).
+            }
+        },
+    )
+}
+
+#[actix_web::head("/stream/{folder_id}/{message_id}")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Actix route extracts each playback dependency as its own extractor"
+)]
+async fn stream_media_head(
+    req: actix_web::HttpRequest,
+    path: web::Path<(String, i32)>,
+    query: web::Query<StreamQuery>,
+    data: web::Data<Arc<TelegramState>>,
+    db: web::Data<crate::db::DbConnection>,
+    parts_cache: web::Data<logical_stream::PartCache>,
+    token_data: web::Data<StreamTokenData>,
+    cache_root: web::Data<PathBuf>,
+    cache_registry: web::Data<Arc<logical_stream::StreamCacheRegistry>>,
+) -> impl Responder {
+    stream_media_inner(
+        req,
+        path,
+        query,
+        data,
+        db,
+        parts_cache,
+        token_data,
+        cache_root,
+        cache_registry,
+    )
+    .await
 }
 
 #[get("/stream/{folder_id}/{message_id}")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Actix route extracts each playback dependency as its own extractor"
+)]
 async fn stream_media(
     req: actix_web::HttpRequest,
     path: web::Path<(String, i32)>,
@@ -772,7 +1650,38 @@ async fn stream_media(
     db: web::Data<crate::db::DbConnection>,
     parts_cache: web::Data<logical_stream::PartCache>,
     token_data: web::Data<StreamTokenData>,
+    cache_root: web::Data<PathBuf>,
+    cache_registry: web::Data<Arc<logical_stream::StreamCacheRegistry>>,
 ) -> impl Responder {
+    stream_media_inner(
+        req,
+        path,
+        query,
+        data,
+        db,
+        parts_cache,
+        token_data,
+        cache_root,
+        cache_registry,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Actix route extracts each playback dependency as its own extractor"
+)]
+async fn stream_media_inner(
+    req: actix_web::HttpRequest,
+    path: web::Path<(String, i32)>,
+    query: web::Query<StreamQuery>,
+    data: web::Data<Arc<TelegramState>>,
+    db: web::Data<crate::db::DbConnection>,
+    parts_cache: web::Data<logical_stream::PartCache>,
+    token_data: web::Data<StreamTokenData>,
+    cache_root: web::Data<PathBuf>,
+    cache_registry: web::Data<Arc<logical_stream::StreamCacheRegistry>>,
+) -> HttpResponse {
     let (folder_id_str, message_id) = path.into_inner();
 
     // Validate session token
@@ -791,6 +1700,20 @@ async fn stream_media(
             return HttpResponse::Forbidden().body("Invalid or missing stream token");
         }
     }
+
+    log::info!(
+        "stream request msg={message_id} range={} ua={} cacheKey={:?} expectedSize={:?}",
+        req.headers()
+            .get(actix_web::http::header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        req.headers()
+            .get(actix_web::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        query.cache_key.as_deref(),
+        query.expected_size
+    );
 
     // Parse folder ID
     let folder_id = if folder_id_str == "me" || folder_id_str == "home" || folder_id_str == "null" {
@@ -840,7 +1763,55 @@ async fn stream_media(
                 )
                 .await
                 {
-                    Ok(media) => build_logical_stream_response(&client, media, &req),
+                    Ok(media) => {
+                        // Every native playback gets the on-disk range cache when
+                        // the caller knows the size; logical files add their stable
+                        // identity, plain files fall back to channel + message id.
+                        let cache = if let Some(expected_size) = query.expected_size {
+                            match crate::commands::video_cache::stable_cache_key(
+                                folder_id,
+                                query.cache_key.as_deref(),
+                                &message_id.to_string(),
+                                "",
+                            ) {
+                                Ok(key) => {
+                                    match cache_registry
+                                        .get_or_open(cache_root.get_ref(), &key, expected_size)
+                                        .await
+                                    {
+                                        Ok(cache) => Some(cache),
+                                        Err(error) => {
+                                            log::warn!(
+                                                "Could not open playback stream cache: {error}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    log::warn!("Could not derive playback cache key: {error}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let duration_secs = media.parts.iter().find_map(|part| match part {
+                            Media::Document(document) => document.duration(),
+                            _ => None,
+                        });
+                        let duration_key = format!("{folder_id:?}:{message_id}");
+                        build_logical_stream_response(
+                            &client,
+                            media,
+                            &req,
+                            cache,
+                            duration_secs,
+                            &duration_key,
+                            query.native.unwrap_or(false),
+                        )
+                        .await
+                    }
                     Err(error) => {
                         log::error!("Failed to resolve video {}: {}", message_id, error);
                         HttpResponse::BadGateway().body(error)
@@ -893,13 +1864,19 @@ pub fn bind_stream_listener(port: u16) -> std::io::Result<TcpListener> {
     }
 }
 
-pub async fn start_server(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The loopback playback server is constructed from independent session services"
+)]
+pub(crate) async fn start_server(
     state: Arc<TelegramState>,
     listener: TcpListener,
     token: String,
     db_pool: crate::db::DbConnection,
     transcode_manager: Arc<TranscodeManager>,
     fmp4_remux: crate::fmp4_remux::Fmp4RemuxState,
+    video_cache_root: PathBuf,
+    stream_cache_registry: Arc<logical_stream::StreamCacheRegistry>,
 ) -> std::io::Result<actix_web::dev::Server> {
     let port = listener.local_addr()?.port();
     let state_data = web::Data::new(state);
@@ -908,6 +1885,8 @@ pub async fn start_server(
     let parts_cache = web::Data::new(logical_stream::PartCache::default());
     let transcode_data = web::Data::new(transcode_manager);
     let fmp4_data = web::Data::new(fmp4_remux);
+    let cache_root = web::Data::new(video_cache_root);
+    let cache_registry = web::Data::new(stream_cache_registry);
 
     log::info!("Starting Streaming Server on port {}", port);
 
@@ -925,7 +1904,8 @@ pub async fn start_server(
                     || origin_bytes == b"null"
             })
             .allow_any_method()
-            .allow_any_header();
+            .allow_any_header()
+            .expose_headers(["Accept-Ranges", "Content-Range", "Content-Length"]);
 
         App::new()
             .wrap(cors)
@@ -935,7 +1915,10 @@ pub async fn start_server(
             .app_data(parts_cache.clone())
             .app_data(transcode_data.clone())
             .app_data(fmp4_data.clone())
+            .app_data(cache_root.clone())
+            .app_data(cache_registry.clone())
             .service(stream_media)
+            .service(stream_media_head)
             .service(serve_subtitle)
             .configure(crate::share_routes::configure_share_routes)
             .configure(crate::transcode::configure_hls_routes)

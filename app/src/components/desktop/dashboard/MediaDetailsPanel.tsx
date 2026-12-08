@@ -1,3 +1,5 @@
+import { useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
 import {
     AudioLines,
     Captions,
@@ -10,6 +12,7 @@ import {
     Info,
     Maximize2,
     Package,
+    Sparkles,
     X,
 } from 'lucide-react';
 import type { MediaTrackInfo, TelegramFile } from '../../../types';
@@ -20,7 +23,9 @@ import {
     getPremiumFileMeta,
 } from '../../../filePresentation';
 import { formatBytes, isAudioFile, isImageFile, isMediaFile, isPdfFile, isVideoFile } from '../../../utils';
+import { useSwipeToClose } from '../../../hooks/useSwipeToClose';
 import { useRichMediaMetadata } from '../../../hooks/useRichMediaMetadata';
+import { mediaClientKey, useMediaMetadata } from '../../../hooks/useMediaMetadata';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 
 interface MediaDetailsPanelProps {
@@ -29,6 +34,10 @@ interface MediaDetailsPanelProps {
     folderName: string;
     onClose: () => void;
     onPreview?: () => void;
+    postersEnabled?: boolean;
+    channelMode?: boolean;
+    readOnly?: boolean;
+    onMatch?: (file: TelegramFile) => void;
 }
 
 interface DetailRowProps {
@@ -101,8 +110,42 @@ export function MediaDetailsPanel({
     folderName,
     onClose,
     onPreview,
+    postersEnabled = false,
+    channelMode = false,
+    readOnly = false,
+    onMatch,
 }: MediaDetailsPanelProps) {
     const shouldProbe = isMediaFile(file.name);
+    const posterEnabled = postersEnabled && channelMode && folderId !== null && isVideoFile(file.name);
+    const posterFiles = useMemo(() => [file], [file]);
+    const posterMetadata = useMediaMetadata({
+        files: posterFiles,
+        folderId,
+        enabled: posterEnabled,
+        pollSharedUpdates: false,
+    });
+    const posterMatch = posterEnabled
+        ? posterMetadata.metadataByKey[mediaClientKey(file, folderId)]
+        : undefined;
+    const [posterLarge, setPosterLarge] = useState('');
+
+    useEffect(() => {
+        if (!posterMatch?.mediaKey) {
+            setPosterLarge('');
+            return;
+        }
+        let cancelled = false;
+        void posterMetadata.getArtwork(posterMatch.mediaKey, 'posterLarge').then((url) => {
+            if (!cancelled) setPosterLarge(url);
+        });
+        return () => { cancelled = true; };
+    }, [
+        posterMatch?.mediaKey,
+        posterMatch?.posterPath,
+        posterMatch?.matchState,
+        posterMatch?.updatedAt,
+        posterMetadata.getArtwork,
+    ]);
     const { data: metadata, isLoading, error } = useRichMediaMetadata(
         file.id,
         folderId,
@@ -110,6 +153,7 @@ export function MediaDetailsPanel({
         shouldProbe,
     );
 
+    const swipe = useSwipeToClose(onClose, 'right');
     const resolution = metadata?.width && metadata?.height
         ? `${metadata.width} × ${metadata.height}`
         : null;
@@ -121,7 +165,7 @@ export function MediaDetailsPanel({
     const subtitleCount = metadata?.subtitle_tracks.length ?? 0;
 
     return (
-        <aside className="tr-media-details" aria-label={`File details for ${file.name}`}>
+        <aside className="tr-media-details" aria-label={`File details for ${file.name}`} {...swipe}>
             <div className="tr-media-details__head">
                 <div className="min-w-0">
                     <div className="tr-media-details__eyebrow">File details</div>
@@ -144,13 +188,82 @@ export function MediaDetailsPanel({
                     folderId={folderId}
                     variant="grid"
                     className="tr-media-details__thumbnail"
-                    onOpen={onPreview}
+                    onOpen={isVideoFile(file.name) ? undefined : onPreview}
                 />
                 <div className="min-w-0">
                     <div className="tr-media-details__identity">{fileTypeLabel(file)}</div>
                     <div className="tr-media-details__summary">{getPremiumFileMeta(file)}</div>
                 </div>
             </div>
+
+            {posterEnabled && (
+                <section className="tr-media-details__section">
+                    <div className="tr-media-details__section-title">
+                        <Sparkles />
+                        Poster
+                    </div>
+                    {posterMetadata.loading ? (
+                        <div className="tr-media-details__status">Checking local poster…</div>
+                    ) : posterMatch ? (
+                        <div className="tr-media-details__poster">
+                            {posterLarge && (
+                                <img src={posterLarge} alt="" className="tr-media-details__poster-image" />
+                            )}
+                            <div className="tr-media-details__poster-info">
+                                <span className="tr-media-details__poster-state">
+                                    {posterMatch.matchState === 'custom'
+                                        ? (readOnly ? 'Shared image' : 'Your image')
+                                        : posterMatch.matchState === 'manual'
+                                            ? (readOnly ? 'Shared poster' : 'Your poster')
+                                            : 'Auto poster'}
+                                </span>
+                                <span className="tr-media-details__poster-meta">
+                                    {[
+                                        posterMatch.year && String(posterMatch.year),
+                                        posterMatch.mediaType === 'tv' && posterMatch.season
+                                            ? (posterMatch.episode
+                                                ? `S${posterMatch.season} E${posterMatch.episode}`
+                                                : `Season ${posterMatch.season}`)
+                                            : null,
+                                    ].filter(Boolean).join(' · ') || 'Local metadata only'}
+                                </span>
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="tr-media-details__status">
+                            No poster matched yet. Your Telegram file is unchanged.
+                        </div>
+                    )}
+                    {!readOnly && onMatch && (
+                        <div className="tr-media-details__poster-actions">
+                            <button
+                                type="button"
+                                onClick={() => onMatch(file)}
+                                className="tr-button tr-button--secondary tr-button--sm"
+                            >
+                                <Sparkles className="h-3.5 w-3.5" />
+                                {posterMatch ? 'Replace poster' : 'Choose poster'}
+                            </button>
+                            {posterMatch && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        void posterMetadata.clearMatch(file).then((removed) => {
+                                            if (removed) toast.success('Local poster removed.');
+                                        }).catch((cause: unknown) => {
+                                            toast.error(`Could not remove the poster: ${String(cause)}`);
+                                        });
+                                    }}
+                                    className="tr-button tr-button--ghost tr-button--sm"
+                                >
+                                    <X className="h-3.5 w-3.5" />
+                                    Clear poster
+                                </button>
+                            )}
+                        </div>
+                    )}
+                </section>
+            )}
 
             <section className="tr-media-details__section">
                 <div className="tr-media-details__section-title">

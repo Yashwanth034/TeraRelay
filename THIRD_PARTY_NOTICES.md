@@ -15,6 +15,7 @@ This document is a release-maintenance summary. The exact resolved versions are 
 | Tokio | async runtime | MIT |
 | reqwest / rustls | networking and TLS | MIT / Apache-2.0 family |
 | hls.js | HLS playback | Apache-2.0 |
+| LibVLC Android 3.7.8 | Native Android audio/video playback engine | LGPL-2.1 |
 | mp4box | MP4 processing | BSD-3-Clause |
 | mp4parse | MP4 parsing | MPL-2.0 |
 | Lucide React | icons | ISC |
@@ -29,6 +30,16 @@ This document is a release-maintenance summary. The exact resolved versions are 
 | Hickory | proxy endpoint DNS resolution | MIT / Apache-2.0 |
 
 The resolved JavaScript dependency graph also contains packages under permissive licenses including MIT, Apache-2.0, ISC, BSD, 0BSD and CC-BY-4.0, plus MPL-2.0 components. The resolved Rust dependency graph contains MIT/Apache/BSD/ISC/MPL/BSL/CDLA/Unicode and other permissive-or-weak-copyleft license expressions.
+
+## Android LibVLC
+
+The Android app uses the VideoLAN LibVLC Android AAR, artifact `org.videolan.android:libvlc-all:3.7.8`, for native media playback. The library is distributed under GNU LGPL version 2.1. A copy of the license is included at [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
+
+Upstream source and release information:
+- LibVLC Android bindings: https://code.videolan.org/videolan/libvlcjni
+- VLC engine: https://code.videolan.org/videolan/vlc
+
+Only the LibVLC playback library is included; TeraRelay does not bundle the VLC for Android application or its GPL user interface. Android distributions must retain the LGPL notice and satisfy the license's applicable source/relinking requirements for the exact binary being shipped.
 
 ## Vendored security compatibility patches
 

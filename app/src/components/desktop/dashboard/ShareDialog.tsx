@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { nativeShareOrCopy, copyToClipboard } from '../../../utils';
 import { useTranslation } from 'react-i18next';
 import { useEscapeToClose } from '../../../hooks/useEscapeToClose';
+import { useSwipeToClose } from '../../../hooks/useSwipeToClose';
 
 interface ShareDialogProps {
     file: TelegramFile;
@@ -33,6 +34,7 @@ export function ShareDialog({ file, folderId, onClose }: ShareDialogProps) {
         if (!generatePendingRef.current) onClose();
     };
     useEscapeToClose(true, closeIfIdle, loading);
+    const swipe = useSwipeToClose(closeIfIdle, 'down');
 
     const handleGenerate = async () => {
         if (generatePendingRef.current) return;
@@ -116,7 +118,7 @@ export function ShareDialog({ file, folderId, onClose }: ShareDialogProps) {
 
     return (
         <div className="tr-modal-backdrop fixed inset-0 z-[100] flex items-center justify-center p-4" onClick={closeIfIdle}>
-            <div className="tr-modal w-full max-w-[440px] overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150" role="dialog" aria-modal="true" aria-busy={loading} aria-labelledby="tr-share-dialog-title" onClick={e => e.stopPropagation()}>
+            <div className="tr-modal w-full max-w-[440px] overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150" role="dialog" aria-modal="true" aria-busy={loading} aria-labelledby="tr-share-dialog-title" onClick={e => e.stopPropagation()} {...swipe}>
                 <div className="tr-modal-header p-4 flex justify-between items-center">
                     <h3 id="tr-share-dialog-title" className="text-telegram-text font-medium flex items-center gap-2">
                         <Link className="w-5 h-5 text-telegram-primary" />
@@ -269,7 +271,7 @@ export function ShareDialog({ file, folderId, onClose }: ShareDialogProps) {
                                     <button
                                         type="button"
                                         onClick={() => { void handleCopy(); }}
-                                        aria-label={copied ? 'Copied share link' : t('common.copy_share_link')}
+                                        aria-label={copied ? 'Copied share link' : t('settings.copy_share_link')}
                                         className={`px-3 py-2 rounded-lg border flex items-center justify-center transition-all ${
                                             copied 
                                                 ? 'bg-emerald-500 border-emerald-500 text-white' 

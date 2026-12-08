@@ -10,12 +10,14 @@ import { useAppUpdate } from '../../../context/AppUpdateContext';
 import { useConfirm } from '../../../context/ConfirmContext';
 import { useTranslation } from 'react-i18next';
 import { LANGUAGES } from '../../../i18n/languages';
-import { ShareInfo, CacheEntry, DetailedCacheInfo } from '../../../types';
+import { ShareInfo, CacheEntry, DetailedCacheInfo, TmdbKeyStatus } from '../../../types';
 import { version as appVersion } from '../../../../package.json';
 import { useTheme } from '../../../context/ThemeContext';
+import { useSwipeToClose } from '../../../hooks/useSwipeToClose';
 import { CustomTheme, ThemeColorPalette, generateThemeId } from '../../../theme/themeEngine';
 import { getDefaultPalette } from '../../../theme/presets';
 import { TeraRelayBrand } from '../../shared/TeraRelayBrand';
+import { PremiumButton } from '../../ui/PremiumPrimitives';
 import { useEscapeToClose } from '../../../hooks/useEscapeToClose';
 import { validateDriveCryptoStatus, validateDriveSyncResult, type DriveCryptoStatusLike } from '../../../deviceContinuity';
 import { normalizeDriveFinderSnapshot, filterDriveFinderEntries, type DriveFinderEntry, type DriveFinderKind } from '../../../driveLocalFinder';
@@ -59,6 +61,8 @@ import { filterDriveTrashEntries, filterDriveTrashAvailability, filterDriveTrash
 interface SettingsModalProps {
     isOpen: boolean;
     onClose: () => void;
+    /** Members only view shared posters; TMDB ownership controls stay hidden. */
+    canManagePosters?: boolean;
 }
 
 interface ApiSettings {
@@ -97,8 +101,9 @@ type SettingsTab = 'general' | 'themes' | 'proxy' | 'vpn' | 'sharing' | 'about';
 
 const SHOW_ADVANCED_SETTINGS = false;
 
-export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
+export function SettingsModal({ isOpen, onClose, canManagePosters = false }: SettingsModalProps) {
     useEscapeToClose(isOpen, onClose);
+    const swipe = useSwipeToClose(onClose, 'down');
     const dialogRef = useRef<HTMLDivElement>(null);
     const closeButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -144,6 +149,19 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     const [linuxAutostartEnabled, setLinuxAutostartEnabled] = useState<boolean | null>(null);
     const [linuxAutostartBusy, setLinuxAutostartBusy] = useState(false);
     const [linuxAutostartError, setLinuxAutostartError] = useState<string | null>(null);
+    const [tmdbKeyStatus, setTmdbKeyStatus] = useState<TmdbKeyStatus | null>(null);
+    const [tmdbKeyInput, setTmdbKeyInput] = useState('');
+    const [tmdbKeyBusy, setTmdbKeyBusy] = useState(false);
+    const [tmdbKeyError, setTmdbKeyError] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        let mounted = true;
+        void invoke<TmdbKeyStatus>('cmd_get_tmdb_key_status')
+            .then((status) => { if (mounted) setTmdbKeyStatus(status); })
+            .catch(() => { if (mounted) setTmdbKeyStatus(null); });
+        return () => { mounted = false; };
+    }, [isOpen, settings.postersEnabled]);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -166,6 +184,36 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             });
         return () => { mounted = false; };
     }, [isOpen]);
+
+    const saveTmdbKey = async () => {
+        if (tmdbKeyBusy) return;
+        setTmdbKeyBusy(true);
+        setTmdbKeyError(null);
+        try {
+            const status = await invoke<TmdbKeyStatus>('cmd_set_tmdb_api_key', { apiKey: tmdbKeyInput.trim() });
+            setTmdbKeyStatus(status);
+            setTmdbKeyInput('');
+            toast.success('TMDB API key saved to this device.');
+        } catch (cause) {
+            setTmdbKeyError(String(cause));
+        } finally {
+            setTmdbKeyBusy(false);
+        }
+    };
+
+    const deleteTmdbKey = async () => {
+        if (tmdbKeyBusy) return;
+        setTmdbKeyBusy(true);
+        setTmdbKeyError(null);
+        try {
+            setTmdbKeyStatus(await invoke<TmdbKeyStatus>('cmd_delete_tmdb_api_key'));
+            toast.success('Saved TMDB API key removed.');
+        } catch (cause) {
+            setTmdbKeyError(String(cause));
+        } finally {
+            setTmdbKeyBusy(false);
+        }
+    };
 
     const toggleLinuxAutostart = async () => {
         if (linuxAutostartEnabled === null || linuxAutostartBusy) return;
@@ -406,7 +454,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
         const ok = await confirm({
             title: t('settings.revoke_link_title'),
             message: t('settings.revoke_link_desc'),
-            confirmText: t('settings.revoke'),
+            confirmText: t('settings.revoke_link'),
             variant: 'danger',
         });
         if (!ok) return;
@@ -1261,6 +1309,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                         aria-modal="true"
                         aria-labelledby="tr-settings-dialog-title"
                         onClick={e => e.stopPropagation()}
+                        {...swipe}
                     >
                         {/* Header */}
                         <div className="tr-modal-header px-5 py-4 flex justify-between items-center">
@@ -1307,6 +1356,90 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                                         transition={{ type: 'spring', damping: 25, stiffness: 220, opacity: { duration: 0.15 } }}
                                         className="space-y-6 w-full"
                                     >
+
+                            <section className="space-y-3">
+                                <h3 className="tr-setting-section-title flex items-center gap-2">
+                                    <Sparkles className="w-3.5 h-3.5" />
+                                    Movie posters
+                                </h3>
+
+                                <div className="tr-setting-row flex items-center justify-between gap-4 p-3">
+                                    <div className="min-w-0">
+                                        <p className="text-sm font-medium text-telegram-text">Enable local poster metadata</p>
+                                        <p className="text-xs text-telegram-subtext">
+                                            Adds a poster view for movie/TV channels. Personal vaults and personal media are untouched.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => updateSetting('postersEnabled', !settings.postersEnabled)}
+                                        aria-label="Enable local poster metadata"
+                                        aria-pressed={settings.postersEnabled}
+                                        className={`relative w-11 h-6 shrink-0 rounded-full transition-colors duration-200 ${settings.postersEnabled ? 'bg-telegram-primary' : 'bg-telegram-border'}`}
+                                    >
+                                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${settings.postersEnabled ? 'translate-x-5' : 'translate-x-0'}`} />
+                                    </button>
+                                </div>
+
+                                {settings.postersEnabled && canManagePosters && (
+                                    <div className="tr-setting-row space-y-2 p-3">
+                                        <div className="flex items-center gap-2">
+                                            <Key className="h-4 w-4 shrink-0 text-telegram-subtext" />
+                                            <p className="text-sm font-medium text-telegram-text">TMDB API key</p>
+                                        </div>
+                                        <p className="text-xs leading-relaxed text-telegram-subtext">
+                                            Save it once. The same key is reused on your phone and other devices. Do not add a second key.
+                                        </p>
+                                        <input
+                                            type="password"
+                                            value={tmdbKeyInput}
+                                            onChange={(event) => setTmdbKeyInput(event.target.value)}
+                                            placeholder={tmdbKeyStatus?.hasKey ? 'Saved — enter a new key to replace' : 'Paste TMDB API key'}
+                                            aria-label="TMDB API key"
+                                            autoComplete="off"
+                                            className="tr-modal-input w-full"
+                                        />
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <PremiumButton
+                                                type="button"
+                                                variant="primary"
+                                                size="sm"
+                                                disabled={tmdbKeyBusy || tmdbKeyInput.trim().length === 0}
+                                                onClick={() => void saveTmdbKey()}
+                                            >
+                                                {tmdbKeyBusy ? 'Saving…' : 'Save key'}
+                                            </PremiumButton>
+                                            {tmdbKeyStatus?.hasKey && tmdbKeyStatus.source !== 'env' && (
+                                                <PremiumButton
+                                                    type="button"
+                                                    variant="secondary"
+                                                    size="sm"
+                                                    disabled={tmdbKeyBusy}
+                                                    onClick={() => void deleteTmdbKey()}
+                                                >
+                                                    Remove saved key
+                                                </PremiumButton>
+                                            )}
+                                            <span className="text-xs text-telegram-subtext">
+                                                {!tmdbKeyStatus ? 'Checking…'
+                                                    : tmdbKeyStatus.hasKey
+                                                        ? `Key active (${tmdbKeyStatus.source})`
+                                                        : tmdbKeyStatus.available
+                                                            ? 'No key saved'
+                                                            : 'OS credential storage unavailable'}
+                                            </span>
+                                        </div>
+                                        {tmdbKeyError && (
+                                            <p className="text-xs text-red-400" role="alert">{tmdbKeyError}</p>
+                                        )}
+                                    </div>
+                                )}
+                                {settings.postersEnabled && !canManagePosters && (
+                                    <p className="text-xs leading-relaxed text-telegram-subtext">
+                                        Posters are supplied by the channel owner. No TMDB API key is needed on this device.
+                                    </p>
+                                )}
+                            </section>
 
                             {linuxAutostartSupported && (
                                 <section className="space-y-3">
@@ -2722,7 +2855,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                                                 try {
                                                     const success = await invoke<boolean>('cmd_test_proxy_traffic');
                                                     if (success) {
-                                                        toast.success(t('settings.proxy_test_success') || 'Proxy connection working!');
+                                                        toast.success(t('settings.proxy_test_success') || 'Proxy connection working.');
                                                     } else {
                                                         toast.error(t('settings.proxy_test_failed') || 'Proxy traffic test failed.');
                                                     }
@@ -3017,7 +3150,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                                             className="w-full h-1.5 rounded-full appearance-none bg-telegram-border accent-telegram-primary cursor-pointer" />
                                     </div>
 
-                                    {/* Auto-Detect VPN */}
+                                    {/* Detect VPN automatically */}
                                     <div className="tr-setting-row flex items-center justify-between p-3">
                                         <div className="flex items-center gap-2">
                                             <Wifi className="w-4 h-4 text-telegram-subtext" />
@@ -3330,7 +3463,7 @@ function ThemesTab() {
         const ok = await confirm({
             title: t('settings.delete_theme'),
             message: t('settings.delete_theme_confirm'),
-            confirmText: t('common.delete'),
+            confirmText: t('files.delete'),
             variant: 'danger',
         });
         if (!ok) return;

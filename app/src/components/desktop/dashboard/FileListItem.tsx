@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Folder, MoreVertical } from 'lucide-react';
 import { TelegramFile } from '../../../types';
-import { createDragGhost, displayFileName } from '../../../utils';
+import { createDragGhost, displayFileName, isVideoFile } from '../../../utils';
 import { getPremiumFileTitle } from '../../../filePresentation';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 import { RichFileMetaText } from '../../shared/RichFileMetaText';
@@ -10,6 +10,7 @@ interface FileListItemProps {
     file: TelegramFile;
     selectedIds: number[];
     onFileClick: (e: React.MouseEvent, id: number) => void;
+    onPreview?: () => void;
     handleContextMenu: (e: React.MouseEvent, file: TelegramFile) => void;
     onDragStart?: (fileIds: number[]) => void;
     onDragEnd?: () => void;
@@ -20,6 +21,7 @@ export function FileListItem({
     file,
     selectedIds,
     onFileClick,
+    onPreview,
     handleContextMenu,
     onDragStart,
     onDragEnd,
@@ -33,6 +35,7 @@ export function FileListItem({
     return (
         <div
             onClick={(event) => onFileClick(event, file.id)}
+            onDoubleClick={() => { if (isVideoFile(file.name)) onPreview?.(); }}
             onContextMenu={(event) => handleContextMenu(event, file)}
             draggable
             onDragStart={(event) => {

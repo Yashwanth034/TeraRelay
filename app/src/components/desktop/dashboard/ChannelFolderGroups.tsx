@@ -10,12 +10,13 @@ import {
     Trash2,
 } from 'lucide-react';
 import type { TelegramFile } from '../../../types';
-import { displayFileName, formatBytes } from '../../../utils';
+import { displayFileName, formatBytes, isVideoFile } from '../../../utils';
 import { getPremiumFileTitle } from '../../../filePresentation';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 import { RichFileMetaText } from '../../shared/RichFileMetaText';
 import { StackedFileRow } from './StackedFileRow';
 import type { ChannelFolderNode } from '../../../channelFolderTree';
+import { collectFolderFiles } from '../../../posterItems';
 
 interface ChannelFolderGroupsProps {
     folders: ChannelFolderNode[];
@@ -31,6 +32,7 @@ interface ChannelFolderGroupsProps {
     onDeleteFolder?: (folder: ChannelFolderNode) => void;
     expandedFolders?: Set<string>;
     onExpandedFoldersChange?: (folders: Set<string>) => void;
+    highlightedFileId?: number | null;
     readOnly?: boolean;
     onMore: (event: React.MouseEvent<HTMLButtonElement>, file: TelegramFile) => void;
 }
@@ -49,6 +51,7 @@ export function ChannelFolderGroups({
     onDeleteFolder,
     expandedFolders: controlledExpandedFolders,
     onExpandedFoldersChange,
+    highlightedFileId = null,
     readOnly = false,
     onMore,
 }: ChannelFolderGroupsProps) {
@@ -66,6 +69,7 @@ export function ChannelFolderGroups({
 
     const renderFile = (file: TelegramFile) => {
         const selected = selectedSet.has(file.id);
+        const highlighted = highlightedFileId === file.id;
         if (file.stack_id && (file.stack_version_count ?? 0) > 1) {
             return (
                 <div key={file.stack_id} className="py-0.5">
@@ -86,6 +90,7 @@ export function ChannelFolderGroups({
                         }}
                         onPreview={onPreview}
                         onDetails={onDetails}
+                        highlightedFileId={highlightedFileId}
                         onDownload={onDownload}
                         onDownloadAll={onDownloadAll}
                         onMore={onMore}
@@ -98,11 +103,13 @@ export function ChannelFolderGroups({
         return (
             <article
                 key={file.logical_file_id || file.id}
+                data-file-message-id={file.id}
                 onClick={(event) => onFileClick(event, file.id)}
                 onDoubleClick={() => onPreview(file, allFiles)}
                 className={[
                     'tr-file-row tr-file-card group relative flex items-center gap-2.5 px-2.5 py-1.5 select-none',
                     selected ? 'tr-file-row--selected' : '',
+                    highlighted ? 'ring-2 ring-inset ring-telegram-primary bg-telegram-primary/10 rounded-xl' : '',
                 ].join(' ')}
             >
                 {selectionMode && (
@@ -123,12 +130,13 @@ export function ChannelFolderGroups({
                 <PremiumFileThumbnail
                     file={file}
                     folderId={activeFolderId}
-                    onOpen={() => onPreview(file, allFiles)}
+                    onOpen={isVideoFile(file.name) ? undefined : () => onPreview(file, allFiles)}
                 />
 
                 <button
                     type="button"
                     onClick={(event) => {
+                        if (isVideoFile(file.name)) return;
                         event.stopPropagation();
                         if (onDetails) onDetails(file);
                         else onPreview(file, allFiles);
@@ -210,6 +218,19 @@ export function ChannelFolderGroups({
                         <span className="shrink-0 text-[11px] tabular-nums text-telegram-subtext">
                             {folder.file_count} {folder.file_count === 1 ? 'file' : 'files'} · {formatBytes(folder.total_bytes)}
                         </span>
+                    </button>
+                    <button
+                        type="button"
+                        className="tr-file-action grid h-8 w-8 shrink-0 place-items-center text-telegram-subtext hover:bg-telegram-hover hover:text-telegram-text"
+                        title="Download all files in this folder"
+                        aria-label={`Download all files in ${folder.name}`}
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            const members = collectFolderFiles(folder).filter(file => file.type !== 'folder');
+                            if (members.length > 0) void onDownloadAll(members);
+                        }}
+                    >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                     {!readOnly && onDeleteFolder && folder.directory_id && (
                         <button

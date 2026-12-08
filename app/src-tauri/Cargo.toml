@@ -1,6 +1,6 @@
 [package]
 name = "terarelay"
-version = "0.2.6"
+version = "0.2.7"
 description = "TeraRelay private Telegram-backed file storage client."
 authors = ["Yashwanth"]
 license-file = "../../LICENSE"
@@ -64,7 +64,7 @@ md5 = "0.8"
 bcrypt = "0.16"
 constant_time_eq = "0.3"
 zip = { version = "9.0.4", default-features = false, features = ["deflate"] }
-sevenz-rust2 = "0.7"
+sevenz-rust2 = "0.21.1"
 walkdir = "2"
 sqlite = { version = "0.37.0", features = ["bundled"] }
 mp4parse = "0.17"
@@ -92,6 +92,7 @@ tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
+gio = "0.18"
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]

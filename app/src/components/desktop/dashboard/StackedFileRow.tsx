@@ -8,7 +8,7 @@ import {
     MoreVertical,
 } from 'lucide-react';
 import type { FileStackView, TelegramFile } from '../../../types';
-import { displayFileName, formatBytes } from '../../../utils';
+import { displayFileName, formatBytes, isVideoFile } from '../../../utils';
 import { getPremiumFileTitle } from '../../../filePresentation';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 import { RichFileMetaText } from '../../shared/RichFileMetaText';
@@ -23,6 +23,7 @@ interface StackedFileRowProps {
     onExpandedChange: (expanded: boolean) => void;
     onPreview: (file: TelegramFile, orderedFiles?: TelegramFile[]) => void;
     onDetails?: (file: TelegramFile) => void;
+    highlightedFileId?: number | null;
     onDownload: (id: number, name: string) => void;
     onDownloadAll: (files: TelegramFile[]) => Promise<void> | void;
     onMore: (event: React.MouseEvent<HTMLButtonElement>, file: TelegramFile) => void;
@@ -57,6 +58,7 @@ export function StackedFileRow({
     onExpandedChange,
     onPreview,
     onDetails,
+    highlightedFileId = null,
     onDownload,
     onDownloadAll,
     onMore,
@@ -112,12 +114,17 @@ export function StackedFileRow({
 
     return (
         <div
+            data-file-message-id={file.id}
             className={[
                 'tr-version-group',
                 expanded ? 'tr-version-group--expanded' : '',
+                highlightedFileId === file.id ? 'ring-2 ring-inset ring-telegram-primary bg-telegram-primary/10 rounded-xl' : '',
             ].join(' ')}
         >
-            <article className={['tr-version-group__parent group relative flex items-center gap-2 px-2.5 select-none', selected ? 'tr-file-row--selected' : ''].join(' ')}>
+            <article
+                data-file-message-id={file.id}
+                className={['tr-version-group__parent group relative flex items-center gap-2 px-2.5 select-none', selected ? 'tr-file-row--selected' : '', highlightedFileId === file.id ? 'ring-2 ring-inset ring-telegram-primary bg-telegram-primary/10 rounded-xl' : ''].join(' ')}
+            >
                 {selectionMode && onToggleSelection && (
                     <button
                         type="button"
@@ -197,22 +204,25 @@ export function StackedFileRow({
                         return (
                             <div
                                 key={memberFile.logical_file_id || memberFile.id}
+                                data-file-message-id={memberFile.id}
                                 className={[
                                     'tr-version-group__member',
                                     member.is_primary ? 'tr-version-group__member--primary' : '',
+                                    highlightedFileId === memberFile.id ? 'ring-2 ring-inset ring-telegram-primary bg-telegram-primary/10 rounded-xl' : '',
                                 ].join(' ')}
                                 onDoubleClick={() => onPreview(memberFile, stack.members.map(item => item.file))}
                             >
                                 <PremiumFileThumbnail
                                     file={memberFile}
                                     folderId={folderId}
-                                    onOpen={() => onPreview(memberFile, stack.members.map(item => item.file))}
+                                    onOpen={isVideoFile(memberFile.name) ? undefined : () => onPreview(memberFile, stack.members.map(item => item.file))}
                                 />
 
                                 <button
                                     type="button"
                                     className="tr-version-group__member-copy"
                                     onClick={() => {
+                                        if (isVideoFile(memberFile.name)) return;
                                         if (onDetails) {
                                             onDetails({
                                                 ...memberFile,
@@ -220,7 +230,7 @@ export function StackedFileRow({
                                                 stack_name: undefined,
                                                 stack_version_count: 0,
                                             });
-                                        } else {
+                                        } else if (!isVideoFile(memberFile.name)) {
                                             onPreview(memberFile, stack.members.map(item => item.file));
                                         }
                                     }}

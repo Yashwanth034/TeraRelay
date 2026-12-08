@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Download, Eye, Folder, Link, MoreVertical, Trash2 } from 'lucide-react';
 import { TelegramFile } from '../../../types';
-import { createDragGhost, displayFileName } from '../../../utils';
+import { createDragGhost, displayFileName, isVideoFile } from '../../../utils';
 import { getPremiumFileMeta, getPremiumFileTitle } from '../../../filePresentation';
 import { PremiumFileThumbnail } from '../../shared/PremiumFileThumbnail';
 import { useVideoMetadata } from '../../../hooks/useVideoMetadata';
@@ -68,6 +68,9 @@ export function FileCard({
             draggable={!isFolder}
             onContextMenu={onContextMenu}
             onClick={onClick}
+            onDoubleClick={() => {
+                if (!isFolder && isVideoFile(file.name)) onPreview?.();
+            }}
             onDragStart={!isFolder ? (event) => {
                 const idsToDrag = selectedIds && selectedIds.includes(file.id) ? selectedIds : [file.id];
                 onDragStart?.(idsToDrag);
@@ -118,7 +121,7 @@ export function FileCard({
                             file={file}
                             folderId={activeFolderId ?? file.folder_id ?? null}
                             variant="grid"
-                            onOpen={onPreview}
+                            onOpen={isVideoFile(file.name) ? undefined : onPreview}
                         />
                     )}
 
@@ -139,7 +142,7 @@ export function FileCard({
 
                     {!isFolder && (
                         <div className="tr-library-card__actions">
-                            {onPreview && (
+                            {onPreview && !isVideoFile(file.name) && (
                                 <button
                                     type="button"
                                     className="tr-library-card__action"

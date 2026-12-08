@@ -415,6 +415,7 @@ export function FileExplorer({
                                         file={file}
                                         selectedIds={selectedIds}
                                         onFileClick={onFileClick}
+                                        onPreview={() => handlePreviewRequest(file)}
                                         handleContextMenu={handleContextMenu}
                                         onDragStart={onDragStart}
                                         onDragEnd={onDragEnd}

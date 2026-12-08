@@ -1,7 +1,6 @@
 import { useState, useRef } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { useQuery } from '@tanstack/react-query';
 import { useScrollAffordance } from '../../../hooks/useScrollAffordance';
+import { useTelegramAccountTier } from '../../../hooks/useTelegramAccountTier';
 import { HardDrive, Folder, Plus, RefreshCw, LogOut, ChevronLeft, ChevronRight, Settings2, Trash2, Check, X, Eye, EyeOff, UserPlus, Crown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SidebarItem } from './SidebarItem';
@@ -33,11 +32,6 @@ import {
     useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-
-interface TelegramAccountTier {
-    is_premium: boolean | null;
-    max_part_size_bytes: number;
-}
 
 const PRESET_COLORS = [
     '#3B82F6', // Blue
@@ -120,6 +114,7 @@ interface SidebarProps {
     onDelete: (id: number, name: string) => void;
     onRename: (id: number, name: string) => void;
     onToggleVisibility: (id: number, name: string, isPublic: boolean) => void;
+    onCopyInvite: (id: number, name: string) => void;
     onCreate: (name: string, storageFolderId?: number) => Promise<void>;
     onJoinChannel: () => void;
     isSyncing: boolean;
@@ -135,7 +130,7 @@ interface SidebarProps {
 }
 
 export function Sidebar({
-    folders, groups = [], activeFolderId, setActiveFolderId, onDrop, onDelete, onRename, onToggleVisibility, onCreate, onJoinChannel,
+    folders, groups = [], activeFolderId, setActiveFolderId, onDrop, onDelete, onRename, onToggleVisibility, onCopyInvite, onCreate, onJoinChannel,
     isSyncing, isConnected, onSync, onLogout,
     onAssignFolderToGroup, onReorderFolders, onUpdateGroupOrder, onCreateGroup, onUpdateGroup, onDeleteGroup
 }: SidebarProps) {
@@ -149,29 +144,12 @@ export function Sidebar({
     const { settings, updateSetting } = useSettings();
     // Read-only status from the same Grammers account used for Boost uploads.
     // Unknown/failed verification must never be displayed as "Free".
-    const accountTier = useQuery({
-        queryKey: ['telegram-account-tier'],
-        queryFn: () => invoke<TelegramAccountTier>('cmd_telegram_account_tier'),
-        enabled: isConnected,
-        retry: false,
-        staleTime: 60_000,
-        refetchInterval: 180_000,
-        refetchOnWindowFocus: true,
-        refetchOnMount: 'always',
-    });
-    const premiumStatus = isConnected && accountTier.isSuccess
-        ? accountTier.data.is_premium
-        : null;
-    const accountTierLabel = premiumStatus === true
-        ? 'Telegram Premium'
-        : premiumStatus === false
-            ? 'Telegram Free'
-            : accountTier.isFetching ? 'Checking Telegram plan' : 'Plan unavailable';
-    const accountTierDetail = premiumStatus === true
-        ? '4 GB per upload part'
-        : premiumStatus === false
-            ? '2 GB per upload part'
-            : '2 GB safe limit until verified';
+    const accountTier = useTelegramAccountTier(isConnected);
+    const premiumStatus = accountTier.tone === 'primary'
+        ? true
+        : accountTier.tone === 'neutral' ? false : null;
+    const accountTierLabel = t(accountTier.labelKey, { defaultValue: accountTier.label });
+    const accountTierDetail = t(accountTier.detailKey, { defaultValue: accountTier.detail });
     const accountTierTooltip = 'Verified against your main Telegram account. TDLib is checked separately when uploading.';
 
     // Grouping States
@@ -492,6 +470,7 @@ export function Sidebar({
                                 onDelete={() => onDelete(folder.id, folder.name)}
                                 onRename={() => onRename(folder.id, folder.name)}
                                 onToggleVisibility={folder.id < 0 ? undefined : () => onToggleVisibility(folder.id, folder.name, !!(folder.is_public || folder.username))}
+                                onCopyInvite={folder.role === 'member' || folder.id < 0 ? undefined : () => onCopyInvite(folder.id, folder.name)}
                                 folderId={folder.id}
                                 isPublic={!!(folder.is_public || folder.username)}
                                 collapsed={settings.sidebarCollapsed}
@@ -525,11 +504,11 @@ export function Sidebar({
                                     className="w-full rounded-lg border border-telegram-border bg-telegram-bg px-2.5 py-2 text-xs text-telegram-text"
                                 >
                                     <option value="dedicated">Dedicated Telegram channel</option>
-                                    <option value="shared">Share existing Telegram storage</option>
+                                    <option value="shared">Reuse a channel I own</option>
                                 </select>
                                 {storageMode === 'shared' && (
                                     <>
-                                        <label htmlFor="new-channel-backing" className="block text-xs text-telegram-subtext">Store files in</label>
+                                        <label htmlFor="new-channel-backing" className="block text-xs text-telegram-subtext">One of my channels</label>
                                         <select
                                             id="new-channel-backing"
                                             value={selectedStorageId ?? ''}
@@ -543,7 +522,7 @@ export function Sidebar({
                                             ))}
                                         </select>
                                         <p className="text-[11px] text-telegram-subtext">
-                                            Separate file lists in TeraRelay, shared Telegram storage. Telegram members of the backing channel can access every stored file.
+                                            This only reuses a Telegram channel you already own. It does not join someone else's channel. People already in that channel can see these files too.
                                         </p>
                                     </>
                                 )}
@@ -670,7 +649,7 @@ export function Sidebar({
                                     type="button"
                                     aria-label="Refresh Telegram account plan"
                                     title="Refresh Telegram account plan"
-                                    onClick={() => { void accountTier.refetch(); }}
+                                    onClick={accountTier.refresh}
                                     disabled={accountTier.isFetching}
                                     className="ml-auto shrink-0 rounded p-1 text-telegram-subtext hover:text-telegram-text disabled:opacity-40"
                                 >

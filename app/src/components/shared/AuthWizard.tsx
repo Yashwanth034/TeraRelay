@@ -31,6 +31,9 @@ interface SecureCredentialStatus {
 
 function AuthThemeToggle() {
     const { theme, toggleTheme } = useTheme();
+    const { isMobile } = usePlatform();
+
+    if (isMobile) return null;
 
     return (
         <button
@@ -382,7 +385,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                                     <button
                                         type="button"
                                         onClick={() => setShowHelp(true)}
-                                        className="inline-flex items-center gap-1.5 text-xs font-medium text-telegram-primary hover:underline"
+                                        className={`inline-flex items-center gap-1.5 text-xs font-medium text-telegram-primary hover:underline${isMobile ? ' min-h-[44px]' : ''}`}
                                     >
                                         <CircleHelp className="h-3.5 w-3.5" />
                                         Get API ID and API Hash

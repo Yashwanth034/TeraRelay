@@ -1,9 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Eye, HardDrive, Trash2, FolderOpen, Pencil, Play, FileText, Link, Copy, ArrowRightLeft, Layers3, Plus, Info, CheckCircle2 } from 'lucide-react';
+import { Eye, HardDrive, Trash2, FolderOpen, Pencil, Play, FileText, Link, Copy, ArrowRightLeft, Layers3, Plus, Info, CheckCircle2, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { TelegramFile, TelegramFolder } from '../../../types';
 import { isMediaFile, isPdfFile } from '../../../utils';
-import { getPremiumFileTitle } from '../../../filePresentation';
 import { toast } from 'sonner';
 
 interface ContextMenuProps {
@@ -22,11 +21,14 @@ interface ContextMenuProps {
     onMove?: () => void;
     onAddVersion?: () => void;
     onManageVersions?: () => void;
+    onMatch?: () => void;
+    onClearMatch?: () => void;
+    hasPosterMatch?: boolean;
     folders?: TelegramFolder[];
     activeFolderId?: number | null;
 }
 
-export function ContextMenu({ x, y, file, onClose, onDownload, onDelete, onPreview, onDetails, onSelect, selected = false, onShare, onRename, onMove, onAddVersion, onManageVersions, folders, activeFolderId }: ContextMenuProps) {
+export function ContextMenu({ x, y, file, onClose, onDownload, onDelete, onPreview, onDetails, onSelect, selected = false, onShare, onRename, onMove, onAddVersion, onManageVersions, onMatch, onClearMatch, hasPosterMatch = false, folders, activeFolderId }: ContextMenuProps) {
     const [adjustedPos, setAdjustedPos] = useState({ x, y });
     const menuRef = useRef<HTMLDivElement>(null);
     const { t } = useTranslation();
@@ -81,8 +83,8 @@ export function ContextMenu({ x, y, file, onClose, onDownload, onDelete, onPrevi
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
         >
-            <div className="tr-popover-title px-2 py-2 truncate max-w-[200px] mb-1">
-                {file.stack_id ? getPremiumFileTitle(file) : file.name}
+            <div className="tr-popover-title px-2 py-2 truncate max-w-[200px] mb-1" title={file.name}>
+                {file.name}
             </div>
 
             {onSelect && (
@@ -130,6 +132,20 @@ export function ContextMenu({ x, y, file, onClose, onDownload, onDelete, onPrevi
                 <button onClick={onDetails} className="tr-menu-item">
                     <Info className="w-4 h-4 text-violet-400" />
                     File details
+                </button>
+            )}
+
+            {file.type !== 'folder' && onMatch && (
+                <button onClick={() => { onMatch(); onClose(); }} className="tr-menu-item">
+                    <Sparkles className="w-4 h-4 text-telegram-primary" />
+                    {hasPosterMatch ? 'Replace poster' : 'Choose poster'}
+                </button>
+            )}
+
+            {file.type !== 'folder' && hasPosterMatch && onClearMatch && (
+                <button onClick={() => { onClearMatch(); onClose(); }} className="tr-menu-item">
+                    <Trash2 className="w-4 h-4 text-red-400" />
+                    Clear poster
                 </button>
             )}
 

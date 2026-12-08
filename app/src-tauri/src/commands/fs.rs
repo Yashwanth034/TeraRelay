@@ -12,7 +12,8 @@ use grammers_session::Session;
 use grammers_tl_types as tl;
 use serde::Serialize;
 use sqlite;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -27,10 +28,16 @@ static UPLOAD_CANCELLATIONS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>
 // Prevent rapid channel switching from launching multiple full refreshes for
 // the same cached listing. The cache itself is durable in the local SQLite DB.
 static CHANNEL_LISTING_REFRESHES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static CHANNEL_LISTING_REFRESH_AGAIN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static CHANNEL_LISTING_ACCOUNT_ID: OnceLock<Mutex<Option<i64>>> = OnceLock::new();
+static CHANNEL_PREFETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn channel_listing_refreshes() -> &'static Mutex<HashSet<String>> {
     CHANNEL_LISTING_REFRESHES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn channel_listing_refresh_again() -> &'static Mutex<HashSet<String>> {
+    CHANNEL_LISTING_REFRESH_AGAIN.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn channel_listing_account_id_cache() -> &'static Mutex<Option<i64>> {
@@ -40,6 +47,9 @@ fn channel_listing_account_id_cache() -> &'static Mutex<Option<i64>> {
 pub fn clear_channel_listing_account_id() {
     if let Ok(mut account_id) = channel_listing_account_id_cache().lock() {
         *account_id = None;
+    }
+    if let Ok(mut listings) = channel_listing_memory().lock() {
+        listings.clear();
     }
 }
 
@@ -104,6 +114,14 @@ pub fn clean_file_uri(raw_path: &str) -> String {
 }
 
 pub fn clean_android_path(raw_path: &str) -> String {
+    // Android URI permissions are granted to the exact Uri returned by the
+    // file picker. Decoding `%3A`/`%2F` inside a content URI changes the
+    // document id, so ContentResolver no longer sees the grant and rejects
+    // openInputStream(). Keep picker content URIs byte-for-byte intact.
+    if raw_path.starts_with("content://") {
+        log::info!("Preserving Android content URI: {}", raw_path);
+        return raw_path.to_string();
+    }
     let decoded = url_decode(raw_path);
     log::info!("URL Decoded path: {}", decoded);
     let mut cleaned = decoded;
@@ -125,7 +143,57 @@ pub fn clean_android_path(raw_path: &str) -> String {
 }
 
 #[cfg(target_os = "android")]
-pub fn copy_to_android_cache(raw_path: &str) -> Result<String, String> {
+fn clear_pending_jni_exception(env: &mut jni::JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_cache_dir(env: &mut jni::JNIEnv, ctx: &jni::objects::JObject) -> Result<String, String> {
+    let cache_dir_file = env
+        .call_method(ctx, "getCacheDir", "()Ljava/io/File;", &[])
+        .map_err(|e| format!("Failed to getCacheDir: {e}"))?
+        .l()
+        .map_err(|e| format!("Cache dir is not an object: {e}"))?;
+    let cache_path_jstr = env
+        .call_method(
+            &cache_dir_file,
+            "getAbsolutePath",
+            "()Ljava/lang/String;",
+            &[],
+        )
+        .map_err(|e| format!("Failed to get absolute path of cache: {e}"))?
+        .l()
+        .map_err(|e| format!("Cache path is not String: {e}"))?;
+    let cache_path_jstring: jni::objects::JString = cache_path_jstr.into();
+    env.get_string(&cache_path_jstring)
+        .map(String::from)
+        .map_err(|e| format!("Failed to convert cache path to Rust: {e}"))
+}
+
+#[cfg(target_os = "android")]
+fn find_stable_upload_cache(cache_dir: &str, transfer_id: &str) -> Option<String> {
+    let directory = crate::commands::transfer_cleanup::android_upload_cache_dir(
+        std::path::Path::new(cache_dir),
+        transfer_id,
+    )?;
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".copying") {
+            continue;
+        }
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_file() && metadata.len() > 0 {
+            return Some(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+pub fn copy_to_android_cache(raw_path: &str, transfer_id: Option<&str>) -> Result<String, String> {
     log::info!("JNI copy_to_android_cache started for path: {}", raw_path);
     let ctx_obj = ndk_context::android_context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx_obj.vm().cast()) }
@@ -134,122 +202,139 @@ pub fn copy_to_android_cache(raw_path: &str) -> Result<String, String> {
         .attach_current_thread()
         .map_err(|e| format!("Failed to attach thread: {}", e))?;
 
-    let ctx = unsafe { jni::objects::JObject::from_raw(ctx_obj.context().cast()) };
+    let result = (|| -> Result<String, String> {
+        let ctx = unsafe { jni::objects::JObject::from_raw(ctx_obj.context().cast()) };
 
-    // 1. URL Decode & Clean Path in Rust
-    let cleaned = clean_android_path(raw_path);
-    log::info!("JNI Cleaned path: {}", cleaned);
-
-    // 2. Parse the selected URI directly through Android's ContentResolver.
-    // No custom MainActivity methods are required; this keeps fresh Tauri
-    // Android projects reproducible and avoids generated Kotlin patches.
-
-    // 3. Parse URI
-    let uri_class = env
-        .find_class("android/net/Uri")
-        .map_err(|e| format!("Failed to find android/net/Uri: {}", e))?;
-    let j_cleaned = env
-        .new_string(&cleaned)
-        .map_err(|e| format!("Failed to create Java string: {}", e))?;
-    let uri_val = env
-        .call_static_method(
-            &uri_class,
-            "parse",
-            "(Ljava/lang/String;)Landroid/net/Uri;",
-            &[jni::objects::JValue::from(&j_cleaned)],
-        )
-        .map_err(|e| format!("Failed to parse URI: {}", e))?;
-
-    let uri = uri_val
-        .l()
-        .map_err(|e| format!("URI result is not an object: {}", e))?;
-
-    if uri.is_null() {
-        return Err("Parsed URI is null".to_string());
-    }
-
-    // 4. Get ContentResolver
-    let content_resolver = env
-        .call_method(
-            &ctx,
-            "getContentResolver",
-            "()Landroid/content/ContentResolver;",
-            &[],
-        )
-        .map_err(|e| format!("Failed to get ContentResolver: {}", e))?
-        .l()
-        .map_err(|e| format!("ContentResolver is not an object: {}", e))?;
-
-    // 5. Take Persistable URI Permission (best-effort, won't throw if it fails)
-    if cleaned.starts_with("content://") {
-        let intent_class = env
-            .find_class("android/content/Intent")
-            .map_err(|e| format!("Failed to find android/content/Intent: {}", e))?;
-        if let Ok(flag_val) =
-            env.get_static_field(&intent_class, "FLAG_GRANT_READ_URI_PERMISSION", "I")
-        {
-            if let Ok(flag_grant_read) = flag_val.i() {
-                let res = env.call_method(
-                    &content_resolver,
-                    "takePersistableUriPermission",
-                    "(Landroid/net/Uri;I)V",
-                    &[
-                        jni::objects::JValue::from(&uri),
-                        jni::objects::JValue::from(flag_grant_read),
-                    ],
-                );
-                if res.is_err() {
-                    log::warn!("JNI: takePersistableUriPermission failed; clearing exception.");
-                    let _ = env.exception_clear();
+        // A paused upload already owns a complete private copy. Reuse it
+        // before touching the picker URI, whose temporary read grant may not
+        // survive an app restart.
+        if let Some(transfer_id) = transfer_id.filter(|id| !id.trim().is_empty()) {
+            if let Ok(cache_path) = android_cache_dir(&mut env, &ctx) {
+                if let Some(cached) = find_stable_upload_cache(&cache_path, transfer_id) {
+                    log::info!("JNI reusing stable upload cache: {}", cached);
+                    return Ok(cached);
                 }
             }
         }
-    }
 
-    // 6. Open Input Stream
-    let input_stream = env
-        .call_method(
-            &content_resolver,
-            "openInputStream",
-            "(Landroid/net/Uri;)Ljava/io/InputStream;",
-            &[jni::objects::JValue::from(&uri)],
-        )
-        .map_err(|e| format!("Failed to openInputStream: {}", e))?
-        .l()
-        .map_err(|e| format!("InputStream is not an object: {}", e))?;
+        // 1. URL Decode & Clean Path in Rust
+        let cleaned = clean_android_path(raw_path);
+        log::info!("JNI Cleaned path: {}", cleaned);
 
-    if input_stream.is_null() {
-        return Err("InputStream is null".to_string());
-    }
+        // 2. Parse the selected URI directly through Android's ContentResolver.
+        // No custom MainActivity methods are required; this keeps fresh Tauri
+        // Android projects reproducible and avoids generated Kotlin patches.
 
-    // 7. Get Cache Dir
-    let cache_dir_file = env
-        .call_method(&ctx, "getCacheDir", "()Ljava/io/File;", &[])
-        .map_err(|e| format!("Failed to getCacheDir: {}", e))?
-        .l()
-        .map_err(|e| format!("Cache dir is not an object: {}", e))?;
+        // 3. Parse URI
+        let uri_class = env
+            .find_class("android/net/Uri")
+            .map_err(|e| format!("Failed to find android/net/Uri: {}", e))?;
+        let j_cleaned = env
+            .new_string(&cleaned)
+            .map_err(|e| format!("Failed to create Java string: {}", e))?;
+        let uri_val = env
+            .call_static_method(
+                &uri_class,
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[jni::objects::JValue::from(&j_cleaned)],
+            )
+            .map_err(|e| format!("Failed to parse URI: {}", e))?;
 
-    let cache_path_jstr = env
-        .call_method(
-            &cache_dir_file,
-            "getAbsolutePath",
-            "()Ljava/lang/String;",
-            &[],
-        )
-        .map_err(|e| format!("Failed to get absolute path of cache: {}", e))?
-        .l()
-        .map_err(|e| format!("Cache path is not String: {}", e))?;
+        let uri = uri_val
+            .l()
+            .map_err(|e| format!("URI result is not an object: {}", e))?;
 
-    let cache_path_jstring: jni::objects::JString = cache_path_jstr.into();
-    let cache_path: String = env
-        .get_string(&cache_path_jstring)
-        .map_err(|e| format!("Failed to convert cache path to Rust: {}", e))?
-        .into();
+        if uri.is_null() {
+            return Err("Parsed URI is null".to_string());
+        }
 
-    // 8. Get display name or file name
-    let mut file_name = "temp_upload".to_string();
-    if cleaned.starts_with("content://") {
-        let cursor_val = env.call_method(
+        // 4. Get ContentResolver
+        let content_resolver = env
+            .call_method(
+                &ctx,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )
+            .map_err(|e| format!("Failed to get ContentResolver: {}", e))?
+            .l()
+            .map_err(|e| format!("ContentResolver is not an object: {}", e))?;
+
+        // 5. Take Persistable URI Permission (best-effort, won't throw if it fails)
+        if cleaned.starts_with("content://") {
+            let intent_class = env
+                .find_class("android/content/Intent")
+                .map_err(|e| format!("Failed to find android/content/Intent: {}", e))?;
+            if let Ok(flag_val) =
+                env.get_static_field(&intent_class, "FLAG_GRANT_READ_URI_PERMISSION", "I")
+            {
+                if let Ok(flag_grant_read) = flag_val.i() {
+                    let res = env.call_method(
+                        &content_resolver,
+                        "takePersistableUriPermission",
+                        "(Landroid/net/Uri;I)V",
+                        &[
+                            jni::objects::JValue::from(&uri),
+                            jni::objects::JValue::from(flag_grant_read),
+                        ],
+                    );
+                    // ACTION_GET_CONTENT grants are temporary and not persistable,
+                    // so this best-effort call normally throws. Clear it before
+                    // using the still-valid temporary grant.
+                    if res.is_err() || env.exception_check().unwrap_or(false) {
+                        log::warn!("JNI: takePersistableUriPermission unavailable; using temporary picker grant.");
+                        clear_pending_jni_exception(&mut env);
+                    }
+                }
+            }
+        }
+
+        // 6. Open Input Stream
+        let input_stream = env
+            .call_method(
+                &content_resolver,
+                "openInputStream",
+                "(Landroid/net/Uri;)Ljava/io/InputStream;",
+                &[jni::objects::JValue::from(&uri)],
+            )
+            .map_err(|e| format!("Failed to openInputStream: {}", e))?
+            .l()
+            .map_err(|e| format!("InputStream is not an object: {}", e))?;
+
+        if input_stream.is_null() {
+            return Err("InputStream is null".to_string());
+        }
+
+        // 7. Get Cache Dir
+        let cache_dir_file = env
+            .call_method(&ctx, "getCacheDir", "()Ljava/io/File;", &[])
+            .map_err(|e| format!("Failed to getCacheDir: {}", e))?
+            .l()
+            .map_err(|e| format!("Cache dir is not an object: {}", e))?;
+
+        let cache_path_jstr = env
+            .call_method(
+                &cache_dir_file,
+                "getAbsolutePath",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .map_err(|e| format!("Failed to get absolute path of cache: {}", e))?
+            .l()
+            .map_err(|e| format!("Cache path is not String: {}", e))?;
+
+        let cache_path_jstring: jni::objects::JString = cache_path_jstr.into();
+        let cache_path: String = env
+            .get_string(&cache_path_jstring)
+            .map_err(|e| format!("Failed to convert cache path to Rust: {}", e))?
+            .into();
+
+        // 8. Get display name or file name
+        let mut file_name = "temp_upload".to_string();
+        let mut source_size: Option<u64> = None;
+        if cleaned.starts_with("content://") {
+            let cursor_val = env.call_method(
             &content_resolver,
             "query",
             "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
@@ -262,181 +347,262 @@ pub fn copy_to_android_cache(raw_path: &str) -> Result<String, String> {
             ],
         );
 
-        if let Ok(c_res) = cursor_val {
-            if let Ok(cursor_obj) = c_res.l() {
-                if !cursor_obj.is_null() {
-                    let j_display_name = env
-                        .new_string("_display_name")
-                        .map_err(|e| format!("Failed to create display name string: {}", e))?;
+            if let Ok(c_res) = cursor_val {
+                if let Ok(cursor_obj) = c_res.l() {
+                    if !cursor_obj.is_null() {
+                        let j_display_name = env
+                            .new_string("_display_name")
+                            .map_err(|e| format!("Failed to create display name string: {}", e))?;
 
-                    let col_index = env
-                        .call_method(
-                            &cursor_obj,
-                            "getColumnIndex",
-                            "(Ljava/lang/String;)I",
-                            &[jni::objects::JValue::from(&j_display_name)],
-                        )
-                        .ok()
-                        .and_then(|r| r.i().ok())
-                        .unwrap_or(-1);
+                        let col_index = env
+                            .call_method(
+                                &cursor_obj,
+                                "getColumnIndex",
+                                "(Ljava/lang/String;)I",
+                                &[jni::objects::JValue::from(&j_display_name)],
+                            )
+                            .ok()
+                            .and_then(|r| r.i().ok())
+                            .unwrap_or(-1);
 
-                    let has_first = env
-                        .call_method(&cursor_obj, "moveToFirst", "()Z", &[])
-                        .ok()
-                        .and_then(|r| r.z().ok())
-                        .unwrap_or(false);
+                        let has_first = env
+                            .call_method(&cursor_obj, "moveToFirst", "()Z", &[])
+                            .ok()
+                            .and_then(|r| r.z().ok())
+                            .unwrap_or(false);
 
-                    if col_index != -1 && has_first {
-                        if let Ok(name_val) = env.call_method(
-                            &cursor_obj,
-                            "getString",
-                            "(I)Ljava/lang/String;",
-                            &[jni::objects::JValue::from(col_index)],
-                        ) {
-                            if let Ok(name_jstr_obj) = name_val.l() {
-                                if !name_jstr_obj.is_null() {
-                                    let name_jstring: jni::objects::JString = name_jstr_obj.into();
-                                    if let Ok(name_rust) =
-                                        env.get_string(&name_jstring).map(String::from)
-                                    {
-                                        file_name = name_rust;
+                        if has_first {
+                            if col_index != -1 {
+                                if let Ok(name_val) = env.call_method(
+                                    &cursor_obj,
+                                    "getString",
+                                    "(I)Ljava/lang/String;",
+                                    &[jni::objects::JValue::from(col_index)],
+                                ) {
+                                    if let Ok(name_jstr_obj) = name_val.l() {
+                                        if !name_jstr_obj.is_null() {
+                                            let name_jstring: jni::objects::JString =
+                                                name_jstr_obj.into();
+                                            if let Ok(name_rust) =
+                                                env.get_string(&name_jstring).map(String::from)
+                                            {
+                                                file_name = name_rust;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Ok(j_size) = env.new_string("_size") {
+                                let size_index = env
+                                    .call_method(
+                                        &cursor_obj,
+                                        "getColumnIndex",
+                                        "(Ljava/lang/String;)I",
+                                        &[jni::objects::JValue::from(&j_size)],
+                                    )
+                                    .ok()
+                                    .and_then(|result| result.i().ok())
+                                    .unwrap_or(-1);
+                                if size_index != -1 {
+                                    if let Ok(value) = env.call_method(
+                                        &cursor_obj,
+                                        "getLong",
+                                        "(I)J",
+                                        &[jni::objects::JValue::from(size_index)],
+                                    ) {
+                                        if let Ok(size) = value.j() {
+                                            if size > 0 {
+                                                source_size = Some(size as u64);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        let _ = env.call_method(&cursor_obj, "close", "()V", &[]);
                     }
-                    let _ = env.call_method(&cursor_obj, "close", "()V", &[]);
                 }
             }
+        } else {
+            if let Some(name) = std::path::Path::new(&cleaned).file_name() {
+                file_name = name.to_string_lossy().to_string();
+            }
         }
-    } else {
-        if let Some(name) = std::path::Path::new(&cleaned).file_name() {
-            file_name = name.to_string_lossy().to_string();
-        }
-    }
 
-    // 9. Create cache file destination
-    let cache_file_name = format!(
-        "upload_{}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        file_name
-    );
-    let dest_path = std::path::Path::new(&cache_path).join(cache_file_name);
-    let dest_path_str = dest_path.to_string_lossy().to_string();
+        // 9. Create a stable cache file destination. Reusing the same path
+        // keeps the upload checkpoint key and source identity unchanged
+        // across pause/resume, so already-uploaded Telegram parts are reused.
+        let stable_path = transfer_id
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| {
+                crate::commands::transfer_cleanup::android_upload_cache_path(
+                    std::path::Path::new(&cache_path),
+                    id,
+                    &file_name,
+                )
+            });
+        let dest_path = stable_path.clone().unwrap_or_else(|| {
+            let cache_file_name = format!(
+                "upload_{}_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                file_name
+            );
+            std::path::Path::new(&cache_path).join(cache_file_name)
+        });
+        let dest_path_str = dest_path.to_string_lossy().to_string();
 
-    // 10. Read InputStream bytes and write to local file in Rust (with retry).
-    //    Uses a helper to avoid duplicating the read loop between first attempt and retry.
-
-    // Helper: read all bytes from an InputStream JObject and write them to dest_path.
-    // Returns Ok(total_bytes_read) on success, or Err(message) on failure.
-    // Closes the stream when done (both on success and on read failure).
-    let read_stream_to_file = |env: &mut jni::JNIEnv,
-                               stream: &jni::objects::JObject,
-                               dest_path: &str|
-     -> Result<u64, String> {
-        let mut out_file = std::fs::File::create(dest_path)
-            .map_err(|e| format!("Failed to create destination cache file: {}", e))?;
-
-        const BUFFER_SIZE: i32 = 65536;
-        let byte_array = env
-            .new_byte_array(BUFFER_SIZE)
-            .map_err(|e| format!("Failed to create Java byte array: {}", e))?;
-
-        let mut total_read: u64 = 0;
-        loop {
-            let bytes_read = match env.call_method(
-                stream,
-                "read",
-                "([B)I",
-                &[jni::objects::JValue::from(&byte_array)],
-            ) {
-                Ok(val) => match val.i() {
-                    Ok(n) => n,
-                    Err(e) => return Err(format!("read result error: {}", e)),
-                },
-                Err(e) => {
-                    let _ = env.exception_clear();
-                    return Err(format!("Failed to read from InputStream: {}", e));
+        if stable_path.is_some() {
+            if let Some(parent) = dest_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!("Failed to create stable upload cache directory: {error}")
+                })?;
+            }
+            if let Ok(metadata) = std::fs::metadata(&dest_path) {
+                let expected_size = source_size.unwrap_or(metadata.len());
+                if metadata.len() > 0 && metadata.len() == expected_size {
+                    let _ = env.call_method(&input_stream, "close", "()V", &[]);
+                    log::info!("JNI reusing stable upload cache: {}", dest_path_str);
+                    return Ok(dest_path_str);
                 }
-            };
+            }
+            let _ = std::fs::remove_file(&dest_path);
+        }
+        let write_path_str = if stable_path.is_some() {
+            format!("{dest_path_str}.copying")
+        } else {
+            dest_path_str.clone()
+        };
 
-            if bytes_read <= 0 {
-                break;
+        // 10. Read InputStream bytes and write to local file in Rust (with retry).
+        //    Uses a helper to avoid duplicating the read loop between first attempt and retry.
+
+        // Helper: read all bytes from an InputStream JObject and write them to dest_path.
+        // Returns Ok(total_bytes_read) on success, or Err(message) on failure.
+        // Closes the stream when done (both on success and on read failure).
+        let read_stream_to_file = |env: &mut jni::JNIEnv,
+                                   stream: &jni::objects::JObject,
+                                   dest_path: &str|
+         -> Result<u64, String> {
+            let mut out_file = std::fs::File::create(dest_path)
+                .map_err(|e| format!("Failed to create destination cache file: {}", e))?;
+
+            const BUFFER_SIZE: i32 = 65536;
+            let byte_array = env
+                .new_byte_array(BUFFER_SIZE)
+                .map_err(|e| format!("Failed to create Java byte array: {}", e))?;
+
+            let mut total_read: u64 = 0;
+            loop {
+                let bytes_read = match env.call_method(
+                    stream,
+                    "read",
+                    "([B)I",
+                    &[jni::objects::JValue::from(&byte_array)],
+                ) {
+                    Ok(val) => match val.i() {
+                        Ok(n) => n,
+                        Err(e) => return Err(format!("read result error: {}", e)),
+                    },
+                    Err(e) => {
+                        let _ = env.exception_clear();
+                        return Err(format!("Failed to read from InputStream: {}", e));
+                    }
+                };
+
+                if bytes_read <= 0 {
+                    break;
+                }
+
+                let java_bytes = env
+                    .convert_byte_array(&byte_array)
+                    .map_err(|e| format!("Failed to convert Java byte array: {}", e))?;
+
+                use std::io::Write;
+                out_file
+                    .write_all(&java_bytes[..bytes_read as usize])
+                    .map_err(|e| format!("Failed to write bytes to cache file: {}", e))?;
+                total_read += bytes_read as u64;
             }
 
-            let java_bytes = env
-                .convert_byte_array(&byte_array)
-                .map_err(|e| format!("Failed to convert Java byte array: {}", e))?;
+            let _ = env.call_method(stream, "close", "()V", &[]);
 
-            use std::io::Write;
-            out_file
-                .write_all(&java_bytes[..bytes_read as usize])
-                .map_err(|e| format!("Failed to write bytes to cache file: {}", e))?;
-            total_read += bytes_read as u64;
+            // Validate the written file is non-empty
+            match std::fs::metadata(dest_path) {
+                Ok(meta) if meta.len() > 0 => Ok(total_read),
+                Ok(meta) => Err(format!(
+                    "File written is {} bytes (read {} bytes from stream)",
+                    meta.len(),
+                    total_read
+                )),
+                Err(e) => Err(format!("Result file missing: {}", e)),
+            }
+        };
+
+        // First attempt: use the already-opened input_stream
+        match read_stream_to_file(&mut env, &input_stream, &write_path_str) {
+            Ok(total_read) => {
+                log::info!(
+                    "JNI InputStream first attempt succeeded: {} ({} bytes)",
+                    dest_path_str,
+                    total_read
+                );
+                if stable_path.is_some() {
+                    std::fs::rename(&write_path_str, &dest_path)
+                        .map_err(|error| format!("Failed to publish upload cache copy: {error}"))?;
+                }
+                return Ok(dest_path_str);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&write_path_str);
+                log::warn!("JNI InputStream first attempt failed: {}. Retrying...", err);
+            }
         }
 
-        let _ = env.call_method(stream, "close", "()V", &[]);
+        // Retry: re-open the InputStream and try again
+        log::info!("JNI InputStream retry attempt for: {}", dest_path_str);
+        let retry_result = env.call_method(
+            &content_resolver,
+            "openInputStream",
+            "(Landroid/net/Uri;)Ljava/io/InputStream;",
+            &[jni::objects::JValue::from(&uri)],
+        );
+        let retry_stream = match retry_result {
+            Ok(val) => match val.l() {
+                Ok(obj) if !obj.is_null() => obj,
+                _ => return Err("Retry: Failed to open InputStream".to_string()),
+            },
+            Err(e) => {
+                let _ = env.exception_clear();
+                return Err(format!("Retry: Failed to open InputStream: {}", e));
+            }
+        };
 
-        // Validate the written file is non-empty
-        match std::fs::metadata(dest_path) {
-            Ok(meta) if meta.len() > 0 => Ok(total_read),
-            Ok(meta) => Err(format!(
-                "File written is {} bytes (read {} bytes from stream)",
-                meta.len(),
-                total_read
-            )),
-            Err(e) => Err(format!("Result file missing: {}", e)),
+        match read_stream_to_file(&mut env, &retry_stream, &write_path_str) {
+            Ok(total_read) => {
+                log::info!(
+                    "JNI InputStream retry succeeded: {} ({} bytes)",
+                    dest_path_str,
+                    total_read
+                );
+                if stable_path.is_some() {
+                    std::fs::rename(&write_path_str, &dest_path)
+                        .map_err(|error| format!("Failed to publish upload cache copy: {error}"))?;
+                }
+                Ok(dest_path_str)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&write_path_str);
+                Err(format!("InputStream copy failed after retry: {}", err))
+            }
         }
-    };
+    })();
 
-    // First attempt: use the already-opened input_stream
-    match read_stream_to_file(&mut env, &input_stream, &dest_path_str) {
-        Ok(total_read) => {
-            log::info!(
-                "JNI InputStream first attempt succeeded: {} ({} bytes)",
-                dest_path_str,
-                total_read
-            );
-            return Ok(dest_path_str);
-        }
-        Err(err) => {
-            log::warn!("JNI InputStream first attempt failed: {}. Retrying...", err);
-        }
-    }
-
-    // Retry: re-open the InputStream and try again
-    log::info!("JNI InputStream retry attempt for: {}", dest_path_str);
-    let retry_result = env.call_method(
-        &content_resolver,
-        "openInputStream",
-        "(Landroid/net/Uri;)Ljava/io/InputStream;",
-        &[jni::objects::JValue::from(&uri)],
-    );
-    let retry_stream = match retry_result {
-        Ok(val) => match val.l() {
-            Ok(obj) if !obj.is_null() => obj,
-            _ => return Err("Retry: Failed to open InputStream".to_string()),
-        },
-        Err(e) => {
-            let _ = env.exception_clear();
-            return Err(format!("Retry: Failed to open InputStream: {}", e));
-        }
-    };
-
-    match read_stream_to_file(&mut env, &retry_stream, &dest_path_str) {
-        Ok(total_read) => {
-            log::info!(
-                "JNI InputStream retry succeeded: {} ({} bytes)",
-                dest_path_str,
-                total_read
-            );
-            Ok(dest_path_str)
-        }
-        Err(err) => Err(format!("InputStream copy failed after retry: {}", err)),
-    }
+    clear_pending_jni_exception(&mut env);
+    result
 }
 
 #[cfg(target_os = "android")]
@@ -449,92 +615,108 @@ fn copy_file_to_android_uri(source_path: &str, destination_uri: &str) -> Result<
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("Failed to attach thread: {}", e))?;
-    let ctx = unsafe { jni::objects::JObject::from_raw(ctx_obj.context().cast()) };
 
-    let uri_class = env
-        .find_class("android/net/Uri")
-        .map_err(|e| format!("Failed to find android/net/Uri: {}", e))?;
-    let j_uri = env
-        .new_string(destination_uri)
-        .map_err(|e| format!("Failed to create destination URI string: {}", e))?;
-    let uri = env
-        .call_static_method(
-            &uri_class,
-            "parse",
-            "(Ljava/lang/String;)Landroid/net/Uri;",
-            &[jni::objects::JValue::from(&j_uri)],
-        )
-        .map_err(|e| format!("Failed to parse destination URI: {}", e))?
-        .l()
-        .map_err(|e| format!("Destination URI is not an object: {}", e))?;
+    let result = (|| -> Result<(), String> {
+        let ctx = unsafe { jni::objects::JObject::from_raw(ctx_obj.context().cast()) };
 
-    let resolver = env
-        .call_method(
-            &ctx,
-            "getContentResolver",
-            "()Landroid/content/ContentResolver;",
-            &[],
-        )
-        .map_err(|e| format!("Failed to get ContentResolver: {}", e))?
-        .l()
-        .map_err(|e| format!("ContentResolver is not an object: {}", e))?;
+        let uri_class = env
+            .find_class("android/net/Uri")
+            .map_err(|e| format!("Failed to find android/net/Uri: {}", e))?;
+        let j_uri = env
+            .new_string(destination_uri)
+            .map_err(|e| format!("Failed to create destination URI string: {}", e))?;
+        let uri = env
+            .call_static_method(
+                &uri_class,
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[jni::objects::JValue::from(&j_uri)],
+            )
+            .map_err(|e| format!("Failed to parse destination URI: {}", e))?
+            .l()
+            .map_err(|e| format!("Destination URI is not an object: {}", e))?;
 
-    let output_stream = env
-        .call_method(
+        let resolver = env
+            .call_method(
+                &ctx,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )
+            .map_err(|e| format!("Failed to get ContentResolver: {}", e))?
+            .l()
+            .map_err(|e| format!("ContentResolver is not an object: {}", e))?;
+
+        let output_stream = match env.call_method(
             &resolver,
             "openOutputStream",
             "(Landroid/net/Uri;)Ljava/io/OutputStream;",
             &[jni::objects::JValue::from(&uri)],
-        )
-        .map_err(|e| format!("Failed to open destination OutputStream: {}", e))?
-        .l()
-        .map_err(|e| format!("OutputStream is not an object: {}", e))?;
-
-    if output_stream.is_null() {
-        return Err("Android save destination returned a null OutputStream".to_string());
-    }
-
-    let mut source = std::fs::File::open(source_path)
-        .map_err(|e| format!("Failed to open downloaded cache file: {}", e))?;
-    let mut buffer = vec![0u8; 256 * 1024];
-
-    let copy_result = (|| -> Result<(), String> {
-        loop {
-            let read = source
-                .read(&mut buffer)
-                .map_err(|e| format!("Failed to read downloaded cache file: {}", e))?;
-            if read == 0 {
-                break;
+        ) {
+            Ok(value) => value
+                .l()
+                .map_err(|e| format!("OutputStream is not an object: {}", e))?,
+            Err(e) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_describe();
+                    clear_pending_jni_exception(&mut env);
+                }
+                return Err(format!("Failed to open destination OutputStream: {}", e));
             }
-            let chunk = env
-                .byte_array_from_slice(&buffer[..read])
-                .map_err(|e| format!("Failed to allocate Android output buffer: {}", e))?;
-            env.call_method(
-                &output_stream,
-                "write",
-                "([B)V",
-                &[jni::objects::JValue::from(&chunk)],
-            )
-            .map_err(|e| format!("Failed to write Android save destination: {}", e))?;
+        };
+
+        if output_stream.is_null() {
+            return Err("Android save destination returned a null OutputStream".to_string());
         }
 
-        env.call_method(&output_stream, "flush", "()V", &[])
-            .map_err(|e| format!("Failed to flush Android save destination: {}", e))?;
-        Ok(())
+        let mut source = std::fs::File::open(source_path)
+            .map_err(|e| format!("Failed to open downloaded cache file: {}", e))?;
+        let mut buffer = vec![0u8; 256 * 1024];
+
+        let copy_result = (|| -> Result<(), String> {
+            loop {
+                let read = source
+                    .read(&mut buffer)
+                    .map_err(|e| format!("Failed to read downloaded cache file: {}", e))?;
+                if read == 0 {
+                    break;
+                }
+                let chunk = env
+                    .byte_array_from_slice(&buffer[..read])
+                    .map_err(|e| format!("Failed to allocate Android output buffer: {}", e))?;
+                env.call_method(
+                    &output_stream,
+                    "write",
+                    "([B)V",
+                    &[jni::objects::JValue::from(&chunk)],
+                )
+                .map_err(|e| format!("Failed to write Android save destination: {}", e))?;
+            }
+
+            env.call_method(&output_stream, "flush", "()V", &[])
+                .map_err(|e| format!("Failed to flush Android save destination: {}", e))?;
+            Ok(())
+        })();
+
+        let close_result = env.call_method(&output_stream, "close", "()V", &[]);
+        if let Err(e) = close_result {
+            if copy_result.is_ok() {
+                return Err(format!("Failed to close Android save destination: {}", e));
+            }
+        }
+
+        copy_result
     })();
 
-    let close_result = env.call_method(&output_stream, "close", "()V", &[]);
-    if let Err(e) = close_result {
-        if copy_result.is_ok() {
-            return Err(format!("Failed to close Android save destination: {}", e));
-        }
-    }
-
-    copy_result
+    clear_pending_jni_exception(&mut env);
+    result
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn copy_to_android_cache(_raw_path: &str) -> Result<String, String> {
+pub fn copy_to_android_cache(
+    _raw_path: &str,
+    _transfer_id: Option<&str>,
+) -> Result<String, String> {
     Err("Not supported on this platform".to_string())
 }
 
@@ -774,8 +956,22 @@ pub async fn cmd_delete_folder(
             &record.logical_id,
         )
         .await?;
-        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-        crate::commands::shared_channels::remove_empty_shared(&conn, folder_id)?;
+        let storage_channel_id = record.storage_channel_id;
+        {
+            let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+            crate::commands::logical_channels::require_owner_role(&conn, folder_id)?;
+            crate::commands::shared_channels::remove_empty_shared(&conn, folder_id)?;
+        }
+        if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+            &client,
+            state.inner(),
+            db_pool.inner(),
+            storage_channel_id,
+        )
+        .await
+        {
+            log::warn!("Could not publish reused channel list: {error}");
+        }
         return Ok(true);
     }
     let role = {
@@ -894,8 +1090,27 @@ pub async fn cmd_rename_folder(
 ) -> Result<bool, String> {
     // Rename the TeraRelay logical view only, not its shared Telegram storage.
     if folder_id < 0 {
-        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-        crate::commands::shared_channels::rename_shared(&conn, folder_id, &new_name)?;
+        let storage_channel_id = {
+            let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+            crate::commands::logical_channels::require_owner_role(&conn, folder_id)?;
+            crate::commands::shared_channels::rename_shared(&conn, folder_id, &new_name)?;
+            crate::commands::shared_channels::record(&conn, folder_id)?
+                .map(|record| record.storage_channel_id)
+        };
+        if let (Some(storage_channel_id), Some(client)) =
+            (storage_channel_id, state.client.lock().await.clone())
+        {
+            if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+                &client,
+                state.inner(),
+                db_pool.inner(),
+                storage_channel_id,
+            )
+            .await
+            {
+                log::warn!("Could not publish reused channel list: {error}");
+            }
+        }
         return Ok(true);
     }
     {
@@ -2234,6 +2449,9 @@ pub async fn cmd_upload_file(
     net_config: State<'_, std::sync::Arc<NetworkConfig>>,
 ) -> Result<UploadFileResult, String> {
     let mut temp_cache_path: Option<String> = None;
+    let resumable_cache = transfer_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
 
     #[cfg(target_os = "ios")]
     {
@@ -2246,7 +2464,7 @@ pub async fn cmd_upload_file(
     #[cfg(target_os = "android")]
     {
         if path.contains("content://") || path.contains("msf:") || path.contains("msf%") {
-            match copy_to_android_cache(&path) {
+            match copy_to_android_cache(&path, transfer_id.as_deref()) {
                 Ok(cached_path) => {
                     log::info!(
                         "JNI STRICT GUARD: Intercepted raw URI. Overwriting path: {} -> {}",
@@ -2285,8 +2503,22 @@ pub async fn cmd_upload_file(
     .await;
 
     if let Some(ref cache_path) = temp_cache_path {
-        let _ = tokio::fs::remove_file(cache_path).await;
-        log::info!("Removed temporary upload cache file: {}", cache_path);
+        if result.is_ok() || !resumable_cache {
+            if resumable_cache {
+                // A stable cache copy lives in its own transfer directory; drop
+                // the whole directory so interrupted `.copying` files go too.
+                if let Some(parent) = std::path::Path::new(cache_path).parent() {
+                    let _ = tokio::fs::remove_dir_all(parent).await;
+                }
+            } else {
+                let _ = tokio::fs::remove_file(cache_path).await;
+            }
+            log::info!("Removed upload cache file: {}", cache_path);
+        } else {
+            // Keep the stable source copy for pause/retry. An explicit cancel
+            // removes it through cmd_cleanup_transfer_partials.
+            log::info!("Keeping upload cache file for resume: {}", cache_path);
+        }
     }
 
     result
@@ -2319,17 +2551,14 @@ async fn cmd_upload_file_inner(
         validate_folder_upload_source(&path, expected_root).await?;
     }
 
-    let explicit_transfer_engine = transfer_engine.is_some();
-    let transfer_engine =
+    let mut transfer_engine =
         crate::commands::transfer_engine::TransferEngine::parse(transfer_engine.as_deref())?;
     let tdlib_platform_supported = crate::commands::transfer_engine::tdlib_platform_supported();
-    if explicit_transfer_engine && transfer_engine.uses_tdlib() && !tdlib_platform_supported {
-        return Err(
-            "TDLib / C++ is not available on this platform. Choose TeraRelay Boost.".to_string(),
-        );
+    // Phones cannot run the desktop C++ engine. Use the parallel Boost path
+    // instead of the one-connection fallback, which stays near 0.5 MB/s.
+    if transfer_engine.uses_tdlib() && !tdlib_platform_supported {
+        transfer_engine = crate::commands::transfer_engine::TransferEngine::Boost;
     }
-    // Missing engine keeps legacy behavior: TDLib on supported Linux builds,
-    // the existing Grammers/MTProto path everywhere else.
     let use_tdlib = transfer_engine.uses_tdlib() && tdlib_platform_supported;
 
     let (logical_channel_id, physical_folder_id) = if let Some(view_channel_id) = folder_id {
@@ -2775,7 +3004,7 @@ async fn cmd_upload_file_inner(
                     let offset = (idx as u64 - 1) * part_size;
                     let len = part_size.min(size - offset);
                     let doc_name = split_part_name(&logical_name, idx, total_parts as u32);
-                    let (temp_path, hash) = crate::tdlib_fast::create_split_temp(
+                    let (temp_part, hash) = crate::tdlib_fast::create_split_temp(
                         &app_handle,
                         &source_path,
                         offset,
@@ -2783,27 +3012,10 @@ async fn cmd_upload_file_inner(
                         &doc_name,
                     )
                     .await?;
-                    if let Err(error) =
-                        crate::commands::transfers::verify_source(&source_path, &expected_source)
-                            .await
-                    {
-                        let parent = temp_path.parent().map(|p| p.to_path_buf());
-                        let _ = tokio::fs::remove_file(&temp_path).await;
-                        if let Some(parent) = parent {
-                            let _ = tokio::fs::remove_dir(parent).await;
-                        }
-                        return Err(error);
-                    }
+                    crate::commands::transfers::verify_source(&source_path, &expected_source)
+                        .await?;
                     let caption = format!("{}#{}", doc_name, hash);
-                    Ok::<_, String>((idx, len, temp_path, caption, hash))
-                }
-            };
-
-            let cleanup_temp = |temp_path: std::path::PathBuf| async move {
-                let parent = temp_path.parent().map(|p| p.to_path_buf());
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                if let Some(parent) = parent {
-                    let _ = tokio::fs::remove_dir(&parent).await;
+                    Ok::<_, String>((idx, len, temp_part, caption, hash))
                 }
             };
 
@@ -2821,10 +3033,9 @@ async fn cmd_upload_file_inner(
             let mut current = prepare_part(first_idx).await?;
 
             loop {
-                let (idx, len, temp_path, caption, hash) = current;
+                let (idx, len, temp_part, caption, hash) = current;
 
                 if *cancel_rx.borrow() {
-                    cleanup_temp(temp_path).await;
                     return Err("Transfer cancelled".to_string());
                 }
 
@@ -2835,7 +3046,7 @@ async fn cmd_upload_file_inner(
                     );
                 }
 
-                let upload_path = temp_path.to_string_lossy().to_string();
+                let upload_path = temp_part.path().to_string_lossy().to_string();
 
                 if let Some(next_idx) = indices.next() {
                     let upload_future = crate::tdlib_fast::upload_document(
@@ -2855,7 +3066,7 @@ async fn cmd_upload_file_inner(
                     let (upload_result, next_result) = if len > SPLIT_PART_SIZE {
                         let uploaded = upload_future.await;
                         let succeeded = uploaded.is_ok();
-                        cleanup_temp(temp_path.clone()).await;
+                        drop(temp_part);
                         let next = if succeeded {
                             prepare_future.await
                         } else {
@@ -2863,19 +3074,14 @@ async fn cmd_upload_file_inner(
                         };
                         (uploaded, next)
                     } else {
-                        tokio::join!(upload_future, prepare_future)
+                        let results = tokio::join!(upload_future, prepare_future);
+                        drop(temp_part);
+                        results
                     };
-
-                    cleanup_temp(temp_path).await;
 
                     let message_id = match upload_result {
                         Ok(message_id) => message_id,
-                        Err(error) => {
-                            if let Ok((_, _, next_temp, _, _)) = next_result {
-                                cleanup_temp(next_temp).await;
-                            }
-                            return Err(error);
-                        }
+                        Err(error) => return Err(error),
                     };
 
                     let chunk = crate::commands::logical_files::ManifestChunkV1 {
@@ -2884,12 +3090,7 @@ async fn cmd_upload_file_inner(
                         size: len,
                         sha256: Some(hash),
                     };
-                    if let Err(error) = journal.record(chunk.clone()) {
-                        if let Ok((_, _, next_temp, _, _)) = next_result {
-                            cleanup_temp(next_temp).await;
-                        }
-                        return Err(error);
-                    }
+                    journal.record(chunk.clone())?;
                     manifest_chunks.insert(idx, chunk);
                     current = next_result?;
                     continue;
@@ -2906,7 +3107,7 @@ async fn cmd_upload_file_inner(
                 )
                 .await;
 
-                cleanup_temp(temp_path).await;
+                drop(temp_part);
 
                 let message_id = result?;
                 let chunk = crate::commands::logical_files::ManifestChunkV1 {
@@ -3660,6 +3861,66 @@ fn ordered_part_ids(
     Ok(parts.into_iter().map(|(_, (id, _, _))| *id).collect())
 }
 
+/// Resolve legacy multipart media through Telegram's server-side caption
+/// search before falling back to a linear history walk. Every accepted result
+/// still passes the exact part-name, count, order, and collision checks used by
+/// the legacy resolver; incomplete search results are never served.
+async fn find_parts_for_streaming(
+    client: &grammers_client::Client,
+    peer: &Peer,
+    base: &str,
+    total: u32,
+) -> Result<Option<Vec<i32>>, String> {
+    if base.trim().chars().count() < 3 {
+        return Ok(None);
+    }
+
+    let mut found: HashMap<u32, (i32, u64, Option<String>)> = HashMap::new();
+    let mut messages = client
+        .search_messages(peer)
+        .query(base)
+        .filter(tl::enums::MessagesFilter::InputMessagesFilterDocument);
+
+    loop {
+        let message = match messages.next().await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(error) => {
+                log::debug!(
+                    "Telegram caption search unavailable for multipart playback; falling back to history scan: {error}"
+                );
+                return Ok(None);
+            }
+        };
+        let size = match message.media() {
+            Some(Media::Document(document)) => u64::try_from(document.size())
+                .map_err(|_| "Invalid Telegram document size".to_string())?,
+            _ => continue,
+        };
+        if let Some((candidate_base, index, candidate_total, hash)) =
+            parse_part_name(&message_display_name(&message))
+        {
+            if candidate_base == base && candidate_total == total {
+                insert_part_candidate(
+                    &mut found,
+                    index,
+                    (message.id(), size, hash.map(str::to_string)),
+                    true,
+                )?;
+            }
+        }
+    }
+
+    if found.len() != total as usize {
+        return Ok(None);
+    }
+
+    match ordered_part_ids(base, total, &found, true) {
+        Ok(ids) => Ok(Some(ids)),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn resolve_parts(
     client: &grammers_client::Client,
     peer: &Peer,
@@ -3681,8 +3942,13 @@ pub(crate) async fn resolve_parts(
         None => return Ok(vec![message_id]),
     };
 
-    let found = find_parts(client, peer, base, total, true).await?;
+    if require_complete {
+        if let Some(ids) = find_parts_for_streaming(client, peer, base, total).await? {
+            return Ok(ids);
+        }
+    }
 
+    let found = find_parts(client, peer, base, total, true).await?;
     ordered_part_ids(base, total, &found, require_complete)
 }
 
@@ -4077,6 +4343,26 @@ where
     clippy::too_many_arguments,
     reason = "Split-part worker carries explicit byte region, integrity and cancellation context"
 )]
+/// Best-effort durable checkpoint for fully written bytes when a part stops
+/// early (pause, cancel, or error). The bytes are already on disk, so keeping
+/// them lets the next attempt continue from the pause point instead of rewinding
+/// to the previous 16 MiB batch boundary.
+async fn confirm_partial_progress(
+    output: &crate::download_output::DownloadOutput,
+    region_start: u64,
+    unconfirmed_start: u64,
+    written: u64,
+) {
+    if written > unconfirmed_start {
+        let _ = output
+            .confirm_region(
+                region_start + unconfirmed_start,
+                written - unconfirmed_start,
+            )
+            .await;
+    }
+}
+
 async fn download_part_to_region(
     client: &grammers_client::Client,
     media: &Media,
@@ -4094,17 +4380,36 @@ async fn download_part_to_region(
     confirmed: u64,
     output: &crate::download_output::DownloadOutput,
 ) -> Result<(), String> {
-    use sha2::Digest;
+    const CONFIRM_BATCH_BYTES: u64 =
+        (CONFIRM_BATCH_CHUNKS as u64) * (BOOST_DOWNLOAD_CHUNK_SIZE as u64);
 
-    let _ = save_path;
-
-    let mut download_iter = client.iter_download(media);
+    // Resume from the longest durable prefix of this part. Confirmed regions are
+    // an in-order prefix because a batch is committed only after every chunk in
+    // it is written. Starting at chunk zero again re-downloaded an entire 2 GB
+    // part when the user paused a few percent into it.
     let mut written: u64 = 0;
+    let mut skip_chunks: u64 = 0;
+    while written < expected_len {
+        let len = (expected_len - written).min(BOOST_DOWNLOAD_CHUNK_SIZE as u64);
+        if !output.is_region_confirmed(region_start + written, len) {
+            break;
+        }
+        skip_chunks += 1;
+        written += len;
+    }
+    let skip_chunks = i32::try_from(skip_chunks)
+        .map_err(|_| "Download part chunk offset overflow".to_string())?;
+
+    let mut download_iter = client
+        .iter_download(media)
+        .chunk_size(BOOST_DOWNLOAD_CHUNK_SIZE)
+        .skip_chunks(skip_chunks);
     let mut retry_budget = net_config.retry_attempts();
-    let mut hasher = expected_hash.map(|_| sha2::Sha256::new());
+    let mut unconfirmed_start = written;
 
     while let Some(chunk) = download_iter.next().await.transpose() {
         if cancelled.read().await.contains(tid) {
+            confirm_partial_progress(output, region_start, unconfirmed_start, written).await;
             return Err("Transfer cancelled".to_string());
         }
         let bytes = match chunk {
@@ -4122,20 +4427,33 @@ async fn download_part_to_region(
                     net_config.retry_base_backoff_ms(),
                     net_config.retry_max_backoff_ms(),
                 ) {
-                    wait_for_transfer_retry(delay, cancelled, tid).await?;
+                    if let Err(error) = wait_for_transfer_retry(delay, cancelled, tid).await {
+                        confirm_partial_progress(output, region_start, unconfirmed_start, written)
+                            .await;
+                        return Err(error);
+                    }
                     continue;
                 }
                 return Err(format!("Download chunk error: {err}"));
             }
         };
         output.write_region(region_start + written, &bytes).await?;
-        if let Some(h) = hasher.as_mut() {
-            h.update(&bytes);
-        }
         written += bytes.len() as u64;
         let total_so_far = counter
             .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed)
             + bytes.len() as u64;
+
+        // Commit a durable checkpoint every 16 MiB so pause/resume loses at
+        // most the batch that was in flight.
+        if written - unconfirmed_start >= CONFIRM_BATCH_BYTES {
+            output
+                .confirm_region(
+                    region_start + unconfirmed_start,
+                    written - unconfirmed_start,
+                )
+                .await?;
+            unconfirmed_start = written;
+        }
 
         let delay = download_throttle_delay(
             total_so_far,
@@ -4144,19 +4462,36 @@ async fn download_part_to_region(
             net_config.download_limit_bytes_per_sec(),
         );
         if !delay.is_zero() {
-            wait_for_transfer_retry(delay, cancelled, tid).await?;
+            if let Err(error) = wait_for_transfer_retry(delay, cancelled, tid).await {
+                confirm_partial_progress(output, region_start, unconfirmed_start, written).await;
+                return Err(error);
+            }
         }
     }
 
     if expected_len > 0 && written != expected_len {
+        confirm_partial_progress(output, region_start, unconfirmed_start, written).await;
         return Err(format!(
             "Incomplete download of part {}/{}: expected {} bytes, received {} bytes",
             part_no, part_count, expected_len, written
         ));
     }
+    if written > unconfirmed_start {
+        output
+            .confirm_region(
+                region_start + unconfirmed_start,
+                written - unconfirmed_start,
+            )
+            .await?;
+    }
 
-    if let (Some(expected), Some(h)) = (expected_hash, hasher) {
-        let actual = format!("{:x}", h.finalize());
+    // The journal proves the already-confirmed prefix is intact, and the fresh
+    // suffix was just written. Hash the assembled part from disk once so the
+    // manifest checksum still covers every byte after a resumed download.
+    if let Some(expected) = expected_hash {
+        let actual =
+            crate::commands::transfers::hash_file_range(save_path, region_start, expected_len)
+                .await?;
         if actual != expected {
             return Err(format!(
                 "Corrupted part {}/{}: checksum mismatch (the stored data does not match what was uploaded)",
@@ -4271,8 +4606,7 @@ async fn download_parts_parallel(
                     confirmed,
                     output,
                 )
-                .await?;
-                output.confirm_region(start, len).await
+                .await
             }
         },
     )
@@ -4296,13 +4630,36 @@ const BOOST_RAW_DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
 const BOOST_DOWNLOAD_INITIAL_LANES: usize = 4;
 const BOOST_DOWNLOAD_MAX_LANES: usize = 8;
 const BOOST_DOWNLOAD_ADAPT_CHUNKS: u64 = 32;
+const CONFIRM_BATCH_CHUNKS: u64 = 32;
 
 fn boost_download_workers() -> usize {
     std::env::var("TERARELAY_BOOST_DOWNLOAD_WORKERS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=8).contains(value))
+        .filter(|value| (1..=BOOST_DOWNLOAD_MAX_LANES).contains(value))
         .unwrap_or(BOOST_DOWNLOAD_WORKERS)
+}
+
+fn boost_transport_label(raw_lanes: bool) -> &'static str {
+    if raw_lanes {
+        "boost-raw"
+    } else {
+        "boost-shared"
+    }
+}
+
+const BOOST_DOWNLOAD_CONNECT_ATTEMPTS: usize = 3;
+const BOOST_DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const BOOST_DOWNLOAD_CONNECT_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(400);
+const BOOST_DOWNLOAD_POOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+
+fn boost_connect_retry_delay(error: &str) -> std::time::Duration {
+    error
+        .strip_prefix("FLOOD_WAIT_")
+        .and_then(|seconds| seconds.parse::<u64>().ok())
+        .map(|seconds| std::time::Duration::from_secs(seconds.clamp(1, 10)))
+        .unwrap_or(BOOST_DOWNLOAD_CONNECT_RETRY_DELAY)
 }
 
 fn boost_download_connection_limit() -> usize {
@@ -4400,6 +4757,96 @@ async fn ensure_transfer_dc_authorized(
     Ok(())
 }
 
+async fn connect_boost_download_lane(
+    lane_index: usize,
+    endpoint: std::net::SocketAddr,
+    proxy_url: Option<String>,
+    auth_key: [u8; 256],
+    api_id: i32,
+    params: &ConnectionParams,
+    pool_deadline: tokio::time::Instant,
+) -> Result<RawUploadSender, String> {
+    let mut last_error = String::new();
+    for attempt in 1..=BOOST_DOWNLOAD_CONNECT_ATTEMPTS {
+        if tokio::time::Instant::now() >= pool_deadline {
+            break;
+        }
+        let proxy = proxy_url.clone();
+        let device_model = params.device_model.clone();
+        let system_version = params.system_version.clone();
+        let app_version = params.app_version.clone();
+        let system_lang_code = params.system_lang_code.clone();
+        let lang_code = params.lang_code.clone();
+        let result = tokio::time::timeout(BOOST_DOWNLOAD_CONNECT_TIMEOUT, async move {
+            let server = if let Some(proxy) = proxy {
+                ServerAddr::Proxied {
+                    address: endpoint,
+                    proxy,
+                }
+            } else {
+                ServerAddr::Tcp { address: endpoint }
+            };
+            let mut sender = connect_with_auth(transport::Full::new(), server, auth_key)
+                .await
+                .map_err(map_error)?;
+            let init = tl::functions::InvokeWithLayer {
+                layer: tl::LAYER,
+                query: tl::functions::InitConnection {
+                    api_id,
+                    device_model,
+                    system_version,
+                    app_version,
+                    system_lang_code,
+                    lang_pack: "".into(),
+                    lang_code,
+                    proxy: None,
+                    params: None,
+                    query: tl::functions::help::GetConfig {},
+                },
+            };
+            sender.invoke(&init).await.map_err(map_error)?;
+            Ok::<RawUploadSender, String>(sender)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(sender)) => return Ok(sender),
+            Ok(Err(error)) => {
+                last_error = error.clone();
+                log::warn!(
+                    "TeraRelay Boost download lane {} attempt {}/{} failed: {}",
+                    lane_index + 1,
+                    attempt,
+                    BOOST_DOWNLOAD_CONNECT_ATTEMPTS,
+                    error
+                );
+            }
+            Err(_) => {
+                last_error = format!(
+                    "connection timed out after {}s",
+                    BOOST_DOWNLOAD_CONNECT_TIMEOUT.as_secs()
+                );
+                log::warn!(
+                    "TeraRelay Boost download lane {} attempt {}/{} timed out",
+                    lane_index + 1,
+                    attempt,
+                    BOOST_DOWNLOAD_CONNECT_ATTEMPTS
+                );
+            }
+        }
+
+        if attempt < BOOST_DOWNLOAD_CONNECT_ATTEMPTS {
+            tokio::time::sleep(boost_connect_retry_delay(&last_error)).await;
+        }
+    }
+
+    if last_error.is_empty() {
+        Err("connection deadline reached before the lane could connect".to_string())
+    } else {
+        Err(last_error)
+    }
+}
+
 async fn build_download_lane_pool(
     main_client: &grammers_client::Client,
     state: &TelegramState,
@@ -4472,59 +4919,53 @@ async fn build_download_lane_pool(
         None => None,
     };
 
-    for lane_index in 0..desired {
-        let server = if let Some(proxy) = &proxy_url {
-            ServerAddr::Proxied {
-                address: endpoint,
-                proxy: proxy.clone(),
-            }
-        } else {
-            ServerAddr::Tcp { address: endpoint }
-        };
+    // Telegram occasionally drops a TCP handshake to a media DC, and the
+    // account session may already occupy one connection. Give every lane its
+    // own retry budget so one transient failure cannot collapse the whole pool
+    // to the single-connection fallback.
+    let pool_deadline = tokio::time::Instant::now() + BOOST_DOWNLOAD_POOL_DEADLINE;
+    let lane_results = futures::future::join_all((0..desired).map(|lane_index| {
+        connect_boost_download_lane(
+            lane_index,
+            endpoint,
+            proxy_url.clone(),
+            auth_key,
+            api_id,
+            &params,
+            pool_deadline,
+        )
+    }))
+    .await;
 
-        let connect_result = async {
-            let mut sender = connect_with_auth(transport::Full::new(), server, auth_key)
-                .await
-                .map_err(map_error)?;
-            let init = tl::functions::InvokeWithLayer {
-                layer: tl::LAYER,
-                query: tl::functions::InitConnection {
-                    api_id,
-                    device_model: params.device_model.clone(),
-                    system_version: params.system_version.clone(),
-                    app_version: params.app_version.clone(),
-                    system_lang_code: params.system_lang_code.clone(),
-                    lang_pack: "".into(),
-                    lang_code: params.lang_code.clone(),
-                    proxy: None,
-                    params: None,
-                    query: tl::functions::help::GetConfig {},
-                },
-            };
-            sender.invoke(&init).await.map_err(map_error)?;
-            Ok::<RawUploadSender, String>(sender)
-        }
-        .await;
-
-        match connect_result {
-            Ok(sender) => {
-                lanes.push(Arc::new(tokio::sync::Mutex::new(sender)));
-            }
-            Err(error) if !lanes.is_empty() => {
+    let mut last_error = String::new();
+    for (lane_index, lane_result) in lane_results.into_iter().enumerate() {
+        match lane_result {
+            Ok(sender) => lanes.push(Arc::new(tokio::sync::Mutex::new(sender))),
+            Err(error) => {
+                last_error = error.clone();
                 log::warn!(
                     "TeraRelay Boost download lane {} could not connect; keeping {} working lane(s): {}",
                     lane_index + 1,
                     lanes.len(),
                     error
                 );
-                break;
             }
-            Err(error) => return Err(error),
         }
     }
 
     if lanes.is_empty() {
-        return Err("No TeraRelay Boost download lanes could be established".to_string());
+        return Err(if last_error.is_empty() {
+            "No TeraRelay Boost download lanes could be established".to_string()
+        } else {
+            format!("No TeraRelay Boost download lanes could be established: {last_error}")
+        });
+    }
+    if lanes.len() < desired {
+        log::warn!(
+            "TeraRelay Boost download pool is partial: {}/{} lanes connected",
+            lanes.len(),
+            desired
+        );
     }
 
     log::info!(
@@ -4687,7 +5128,8 @@ async fn download_single_document_boost_shared_client(
     let started = std::time::Instant::now();
 
     log::info!(
-        "Download transport: TeraRelay Boost, single-document parallel, workers={}, chunks={}, bytes={}",
+        "Download transport: TeraRelay Boost {}, single-document parallel, workers={}, chunks={}, bytes={}",
+        boost_transport_label(false),
         workers,
         chunk_count,
         expected_len
@@ -4728,7 +5170,7 @@ async fn download_single_document_boost_shared_client(
     };
 
     let result = drain_download_tasks(
-        futures::stream::iter((0..chunk_count).step_by(BOOST_DOWNLOAD_ADAPT_CHUNKS as usize)),
+        futures::stream::iter((0..chunk_count).step_by(CONFIRM_BATCH_CHUNKS as usize)),
         workers,
         |block_start| {
             let counter = counter.clone();
@@ -4737,13 +5179,15 @@ async fn download_single_document_boost_shared_client(
                     return Err("Transfer cancelled".to_string());
                 }
 
-                let block_end = (block_start + BOOST_DOWNLOAD_ADAPT_CHUNKS).min(chunk_count);
+                let block_end = (block_start + CONFIRM_BATCH_CHUNKS).min(chunk_count);
                 let region_offset = block_start * chunk_size;
                 let region_len =
-                    (expected_len - region_offset).min(BOOST_DOWNLOAD_ADAPT_CHUNKS * chunk_size);
+                    (expected_len - region_offset).min(CONFIRM_BATCH_CHUNKS * chunk_size);
                 if output.is_region_confirmed(region_offset, region_len) {
                     return Ok(());
                 }
+                let (network_tx, mut network_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+                let mut completed = BTreeMap::new();
                 for chunk_index in block_start..block_end {
                     let offset = chunk_index * chunk_size;
                     let expected_chunk_len = (expected_len - offset).min(chunk_size) as usize;
@@ -4799,22 +5243,45 @@ async fn download_single_document_boost_shared_client(
                         ));
                     }
 
-                    output.write_region(offset, &bytes).await?;
-
-                    let total_so_far = counter
-                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed)
-                        + bytes.len() as u64;
-                    let delay = download_throttle_delay(
-                        total_so_far,
-                        confirmed,
-                        started.elapsed().as_secs_f64(),
-                        net_config.download_limit_bytes_per_sec(),
-                    );
-                    if !delay.is_zero() {
-                        wait_for_transfer_retry(delay, cancelled, tid).await?;
-                    }
+                    let observed = network_tx.send(bytes.len() as u64);
+                    observed
+                        .map_err(|_| "Boost download observation channel closed".to_string())?;
+                    completed.insert(chunk_index, bytes);
                 }
-                output.confirm_region(region_offset, region_len).await?;
+                drop(network_tx);
+                let mut observation_bytes = 0u64;
+                while let Some(network_bytes) = network_rx.recv().await {
+                    observation_bytes = observation_bytes.saturating_add(network_bytes);
+                }
+                let total_so_far = counter
+                    .fetch_add(observation_bytes, std::sync::atomic::Ordering::Relaxed)
+                    + observation_bytes;
+                let delay = download_throttle_delay(
+                    total_so_far,
+                    confirmed,
+                    started.elapsed().as_secs_f64(),
+                    net_config.download_limit_bytes_per_sec(),
+                );
+                if !delay.is_zero() {
+                    wait_for_transfer_retry(delay, cancelled, tid).await?;
+                }
+
+                let first = block_start;
+                let mut buf = Vec::new();
+                let mut next = block_start;
+                while next < block_end {
+                    let Some(chunk) = completed.remove(&next) else {
+                        return Err(format!(
+                            "TeraRelay Boost lost chunk {} before staging",
+                            next + 1
+                        ));
+                    };
+                    buf.extend_from_slice(&chunk);
+                    next += 1;
+                }
+                let len = buf.len() as u64;
+                output.write_region(first * chunk_size, &buf).await?;
+                output.confirm_region(first * chunk_size, len).await?;
                 Ok(())
             }
         },
@@ -4931,7 +5398,8 @@ async fn download_single_document_boost(
     let mut reference_refreshes = 0;
 
     log::info!(
-        "Download transport: TeraRelay Boost V2, dc={}, endpoint={}, lanes={}/{}, chunk={} KiB, bytes={}",
+        "Download transport: TeraRelay Boost V2 {}, dc={}, endpoint={}, lanes={}/{}, chunk={} KiB, bytes={}",
+        boost_transport_label(true),
         pool.dc_id,
         pool.endpoint,
         active_lanes,
@@ -5144,13 +5612,11 @@ pub async fn cmd_download_file(
     net_config: State<'_, std::sync::Arc<NetworkConfig>>,
 ) -> Result<String, String> {
     let explicit_transfer_engine = req.transfer_engine.is_some();
-    let transfer_engine =
+    let mut transfer_engine =
         crate::commands::transfer_engine::TransferEngine::parse(req.transfer_engine.as_deref())?;
     let tdlib_platform_supported = crate::commands::transfer_engine::tdlib_platform_supported();
-    if explicit_transfer_engine && transfer_engine.uses_tdlib() && !tdlib_platform_supported {
-        return Err(
-            "TDLib / C++ is not available on this platform. Choose TeraRelay Boost.".to_string(),
-        );
+    if transfer_engine.uses_tdlib() && !tdlib_platform_supported {
+        transfer_engine = crate::commands::transfer_engine::TransferEngine::Boost;
     }
     let use_tdlib = transfer_engine.uses_tdlib() && tdlib_platform_supported;
 
@@ -5178,14 +5644,23 @@ pub async fn cmd_download_file(
             std::fs::create_dir_all(&cache_dir)
                 .map_err(|e| format!("Failed to create Android cache dir: {}", e))?;
 
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let cache_path = cache_dir
-                .join(format!("download_{}_{}.part", message_id, nonce))
-                .to_string_lossy()
-                .to_string();
+            // A stable cache name is what lets pause/resume find the same
+            // resume journal and confirmed byte regions after a retry. Only
+            // legacy callers without a transfer ID fall back to a unique name.
+            let cache_path = if let Some(stable) =
+                crate::commands::transfer_cleanup::android_download_cache_path(&cache_dir, &tid)
+            {
+                stable.to_string_lossy().to_string()
+            } else {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                cache_dir
+                    .join(format!("download_{}_{}.part", message_id, nonce))
+                    .to_string_lossy()
+                    .to_string()
+            };
 
             log::info!(
                 "Android download: using save-dialog URI with temporary cache '{}'",
@@ -6413,13 +6888,106 @@ fn channel_file_listing_cache_round_trips_without_cross_channel_leaks() {
     assert!(read_cached_channel_listing(&db, 2002, None).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn paged_channel_listing_survives_past_the_single_document_cache() {
+    clear_channel_listing_account_id();
+    let conn = sqlite::open(":memory:").unwrap();
+    conn.execute(
+        "CREATE TABLE channel_file_listing_cache (
+            folder_key TEXT PRIMARY KEY NOT NULL,
+            files_json TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        )",
+    )
+    .unwrap();
+    let db: DbConnection = Arc::new(Mutex::new(conn));
+    let files: Vec<FileMetadata> = (0..900)
+        .map(|id| FileMetadata {
+            id,
+            folder_id: Some(9),
+            name: format!("file-{id}.mp4"),
+            size: 10,
+            mime_type: None,
+            file_ext: Some("mp4".to_string()),
+            created_at: "2026-12-03".to_string(),
+            icon_type: "file".to_string(),
+            is_split: false,
+            logical_file_id: None,
+            stack_id: None,
+            stack_name: None,
+            stack_version_count: 0,
+            stack_label: None,
+        })
+        .collect();
+    let key = channel_listing_cache_key(4242, Some(9));
+    {
+        let conn = db.lock().unwrap();
+        write_paged_channel_listing(&conn, &key, &files).unwrap();
+    }
+    let read = read_cached_channel_listing(&db, 4242, Some(9)).unwrap();
+    assert_eq!(read.len(), 900);
+    assert_eq!(read[0].name, "file-0.mp4");
+    assert_eq!(read[899].name, "file-899.mp4");
+}
+
 #[derive(Clone, Serialize)]
 struct ChannelFilesUpdated {
     folder_id: Option<i64>,
     files: Vec<FileMetadata>,
+    file_count: usize,
+    paged: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct FileListingPage {
+    files: Vec<FileMetadata>,
+    offset: usize,
+    total: usize,
 }
 
 const MAX_CACHED_CHANNEL_LISTING_BYTES: usize = 16 * 1024 * 1024;
+const FILE_LISTING_PAGE_FILES: usize = 400;
+const FILE_LISTING_EVENT_MAX_FILES: usize = 1_500;
+
+fn channel_listing_memory() -> &'static Mutex<HashMap<String, Arc<Vec<FileMetadata>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<FileMetadata>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_channel_listing(key: &str, files: Vec<FileMetadata>) -> Arc<Vec<FileMetadata>> {
+    let stored = Arc::new(files);
+    if let Ok(mut cache) = channel_listing_memory().lock() {
+        cache.insert(key.to_string(), stored.clone());
+    }
+    stored
+}
+
+fn cached_channel_listing_memory(key: &str) -> Option<Arc<Vec<FileMetadata>>> {
+    channel_listing_memory()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).cloned())
+}
+
+fn listing_update(folder_id: Option<i64>, files: Vec<FileMetadata>) -> ChannelFilesUpdated {
+    let file_count = files.len();
+    if file_count <= FILE_LISTING_EVENT_MAX_FILES {
+        ChannelFilesUpdated {
+            folder_id,
+            files,
+            file_count,
+            paged: false,
+        }
+    } else {
+        ChannelFilesUpdated {
+            folder_id,
+            files: Vec::new(),
+            file_count,
+            paged: true,
+        }
+    }
+}
 
 fn channel_listing_cache_key(account_id: i64, folder_id: Option<i64>) -> String {
     let folder =
@@ -6427,22 +6995,111 @@ fn channel_listing_cache_key(account_id: i64, folder_id: Option<i64>) -> String 
     format!("account:{account_id}:{folder}")
 }
 
+fn listing_page_key(base: &str, index: usize) -> String {
+    format!("{base}#page#{index}")
+}
+
+fn listing_manifest_key(base: &str) -> String {
+    format!("{base}#manifest")
+}
+
+fn read_listing_json(conn: &sqlite::Connection, key: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare("SELECT files_json FROM channel_file_listing_cache WHERE folder_key = ?1")
+        .ok()?;
+    stmt.bind((1, key)).ok()?;
+    if stmt.next().ok()? != sqlite::State::Row {
+        return None;
+    }
+    stmt.read::<String, _>(0).ok()
+}
+
+fn upsert_listing_json(conn: &sqlite::Connection, key: &str, json: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO channel_file_listing_cache (folder_key, files_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(folder_key) DO UPDATE SET
+                 files_json = excluded.files_json,
+                 updated_at_ms = excluded.updated_at_ms",
+        )
+        .map_err(|error| error.to_string())?;
+    stmt.bind((1, key)).map_err(|error| error.to_string())?;
+    stmt.bind((2, json)).map_err(|error| error.to_string())?;
+    stmt.bind((3, chrono::Utc::now().timestamp_millis()))
+        .map_err(|error| error.to_string())?;
+    stmt.next().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn delete_listing_key(conn: &sqlite::Connection, key: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("DELETE FROM channel_file_listing_cache WHERE folder_key = ?1")
+        .map_err(|error| error.to_string())?;
+    stmt.bind((1, key)).map_err(|error| error.to_string())?;
+    stmt.next().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn delete_paged_channel_listing(conn: &sqlite::Connection, key: &str) -> Result<(), String> {
+    let manifest_key = listing_manifest_key(key);
+    let pages = read_listing_json(conn, &manifest_key)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|manifest| manifest.get("pages")?.as_u64())
+        .unwrap_or(0) as usize;
+    for index in 0..pages {
+        delete_listing_key(conn, &listing_page_key(key, index))?;
+    }
+    delete_listing_key(conn, &manifest_key)
+}
+
+fn write_paged_channel_listing(
+    conn: &sqlite::Connection,
+    key: &str,
+    files: &[FileMetadata],
+) -> Result<(), String> {
+    delete_paged_channel_listing(conn, key)?;
+    delete_listing_key(conn, key)?;
+    let page_count = files.len().div_ceil(FILE_LISTING_PAGE_FILES).max(1);
+    for (index, chunk) in files.chunks(FILE_LISTING_PAGE_FILES).enumerate() {
+        let page_json = serde_json::to_string(chunk).map_err(|error| error.to_string())?;
+        upsert_listing_json(conn, &listing_page_key(key, index), &page_json)?;
+    }
+    let manifest = format!("{{\"pages\":{page_count},\"count\":{}}}", files.len());
+    upsert_listing_json(conn, &listing_manifest_key(key), &manifest)
+}
+
+fn read_paged_channel_listing(conn: &sqlite::Connection, key: &str) -> Option<Vec<FileMetadata>> {
+    let manifest = read_listing_json(conn, &listing_manifest_key(key))?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let pages = manifest.get("pages")?.as_u64()? as usize;
+    let mut files = Vec::new();
+    for index in 0..pages {
+        let page_json = read_listing_json(conn, &listing_page_key(key, index))?;
+        let mut page: Vec<FileMetadata> = serde_json::from_str(&page_json).ok()?;
+        files.append(&mut page);
+    }
+    Some(files)
+}
+
 fn read_cached_channel_listing(
     db_pool: &DbConnection,
     account_id: i64,
     folder_id: Option<i64>,
 ) -> Option<Vec<FileMetadata>> {
-    let conn = db_pool.lock().ok()?;
-    let mut stmt = conn
-        .prepare("SELECT files_json FROM channel_file_listing_cache WHERE folder_key = ?1")
-        .ok()?;
     let key = channel_listing_cache_key(account_id, folder_id);
-    stmt.bind((1, key.as_str())).ok()?;
-    if stmt.next().ok()? != sqlite::State::Row {
-        return None;
+    if let Some(hit) = cached_channel_listing_memory(&key) {
+        return Some((*hit).clone());
     }
-    let json = stmt.read::<String, _>(0).ok()?;
-    serde_json::from_str(&json).ok()
+    let conn = db_pool.lock().ok()?;
+    if let Some(json) = read_listing_json(&conn, &key) {
+        let files = serde_json::from_str(&json).ok()?;
+        let _ = remember_channel_listing(&key, files);
+        return cached_channel_listing_memory(&key).map(|hit| (*hit).clone());
+    }
+    let files = read_paged_channel_listing(&conn, &key)?;
+    let _ = remember_channel_listing(&key, files);
+    cached_channel_listing_memory(&key).map(|hit| (*hit).clone())
 }
 
 fn write_cached_channel_listing(
@@ -6454,34 +7111,12 @@ fn write_cached_channel_listing(
     let json = serde_json::to_string(files).map_err(|error| error.to_string())?;
     let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
     let key = channel_listing_cache_key(account_id, folder_id);
+    let _ = remember_channel_listing(&key, files.to_vec());
     if json.len() > MAX_CACHED_CHANNEL_LISTING_BYTES {
-        let mut remove = conn
-            .prepare("DELETE FROM channel_file_listing_cache WHERE folder_key = ?1")
-            .map_err(|error| error.to_string())?;
-        remove
-            .bind((1, key.as_str()))
-            .map_err(|error| error.to_string())?;
-        remove.next().map_err(|error| error.to_string())?;
-        return Ok(());
+        return write_paged_channel_listing(&conn, &key, files);
     }
-
-    let mut stmt = conn
-        .prepare(
-            "INSERT INTO channel_file_listing_cache (folder_key, files_json, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(folder_key) DO UPDATE SET
-                 files_json = excluded.files_json,
-                 updated_at_ms = excluded.updated_at_ms",
-        )
-        .map_err(|error| error.to_string())?;
-    stmt.bind((1, key.as_str()))
-        .map_err(|error| error.to_string())?;
-    stmt.bind((2, json.as_str()))
-        .map_err(|error| error.to_string())?;
-    stmt.bind((3, chrono::Utc::now().timestamp_millis()))
-        .map_err(|error| error.to_string())?;
-    stmt.next().map_err(|error| error.to_string())?;
-    Ok(())
+    delete_paged_channel_listing(&conn, &key)?;
+    upsert_listing_json(&conn, &key, &json)
 }
 
 fn queue_cached_channel_listing_refresh(
@@ -6499,35 +7134,57 @@ fn queue_cached_channel_listing_refresh(
             return;
         };
         if !active.insert(cache_key.clone()) {
+            // An upload can finish while the open-channel refresh is still
+            // reading Telegram. Run one more pass so the new file is published.
+            if let Ok(mut again) = channel_listing_refresh_again().lock() {
+                again.insert(cache_key);
+            }
             return;
         }
     }
 
     tauri::async_runtime::spawn(async move {
-        match get_files_from_telegram(folder_id, client, peer_cache, db_pool.clone()).await {
-            Ok(files) => {
-                // A refresh can outlive logout/account switching. Never publish
-                // results from an old Telegram identity into the new session.
-                let current_client = active_client.lock().await.clone();
-                let active_account_id = match current_client {
-                    Some(current) => current.get_me().await.ok().map(|user| user.raw.id()),
-                    None => None,
-                };
-                if active_account_id == Some(account_id) {
-                    if let Err(error) =
-                        write_cached_channel_listing(&db_pool, account_id, folder_id, &files)
-                    {
-                        log::warn!(
-                            "Could not update cached file listing for {folder_id:?}: {error}"
-                        );
+        loop {
+            match get_files_from_telegram(
+                folder_id,
+                client.clone(),
+                peer_cache.clone(),
+                db_pool.clone(),
+            )
+            .await
+            {
+                Ok(files) => {
+                    // A refresh can outlive logout/account switching. Never publish
+                    // results from an old Telegram identity into the new session.
+                    let current_client = active_client.lock().await.clone();
+                    let active_account_id = match current_client {
+                        Some(current) => current.get_me().await.ok().map(|user| user.raw.id()),
+                        None => None,
+                    };
+                    if active_account_id == Some(account_id) {
+                        if let Err(error) =
+                            write_cached_channel_listing(&db_pool, account_id, folder_id, &files)
+                        {
+                            log::warn!(
+                                "Could not update cached file listing for {folder_id:?}: {error}"
+                            );
+                        }
+                        let _ = app.emit("files-updated", listing_update(folder_id, files));
+                    } else {
+                        log::debug!("Discarded stale channel listing refresh for {folder_id:?} after account change");
                     }
-                    let _ = app.emit("files-updated", ChannelFilesUpdated { folder_id, files });
-                } else {
-                    log::debug!("Discarded stale channel listing refresh for {folder_id:?} after account change");
+                }
+                Err(error) => {
+                    log::warn!("Background file-list refresh failed for {folder_id:?}: {error}");
                 }
             }
-            Err(error) => {
-                log::warn!("Background file-list refresh failed for {folder_id:?}: {error}");
+
+            let run_again = channel_listing_refresh_again()
+                .lock()
+                .map(|mut again| again.remove(&cache_key))
+                .unwrap_or(false);
+            if !run_again {
+                break;
             }
         }
 
@@ -6601,6 +7258,365 @@ pub async fn cmd_get_files(
     Ok(files)
 }
 
+/// One page of a channel listing. The UI walks `offset` until `files` is
+/// shorter than the page so a large channel never crosses the webview in one
+/// message.
+#[tauri::command]
+pub async fn cmd_get_files_page(
+    folder_id: Option<i64>,
+    offset: u32,
+    limit: u32,
+    app: AppHandle,
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<FileListingPage, String> {
+    let limit = usize::try_from(limit)
+        .unwrap_or(FILE_LISTING_PAGE_FILES)
+        .clamp(1, 500);
+    let offset = usize::try_from(offset).unwrap_or(0);
+    let client_opt = { state.client.lock().await.clone() };
+    let account_id = match client_opt.as_ref() {
+        Some(client) => get_channel_listing_account_id(client).await.ok(),
+        None => None,
+    };
+    let stored = account_id.and_then(|account_id| {
+        cached_channel_listing_memory(&channel_listing_cache_key(account_id, folder_id))
+    });
+    let stored = if let Some(stored) = stored {
+        // Same as cmd_get_files: show the list we have, then reload from
+        // Telegram so a file that just finished uploading appears.
+        if offset == 0 {
+            if let (Some(client), Some(account_id)) = (client_opt.clone(), account_id) {
+                queue_cached_channel_listing_refresh(
+                    app.clone(),
+                    account_id,
+                    folder_id,
+                    client,
+                    state.client.clone(),
+                    state.peer_cache.clone(),
+                    db_pool.inner().clone(),
+                );
+            }
+        }
+        stored
+    } else {
+        let files = cmd_get_files(folder_id, app, state, db_pool).await?;
+        match account_id {
+            Some(account_id) => {
+                remember_channel_listing(&channel_listing_cache_key(account_id, folder_id), files)
+            }
+            None => Arc::new(files),
+        }
+    };
+    let total = stored.len();
+    let files = stored.iter().skip(offset).take(limit).cloned().collect();
+    Ok(FileListingPage {
+        files,
+        offset,
+        total,
+    })
+}
+
+/// File counts already materialized in the durable per-account listing cache.
+/// Used to show channel contents immediately and to open a populated channel
+/// on a fresh device instead of an empty Personal Vault.
+#[tauri::command]
+pub async fn cmd_get_cached_channel_file_counts(
+    folder_ids: Vec<i64>,
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<HashMap<i64, usize>, String> {
+    let client_opt = { state.client.lock().await.clone() };
+    let Some(client) = client_opt else {
+        return Ok(HashMap::new());
+    };
+    let account_id = get_channel_listing_account_id(&client).await?;
+    let mut counts = HashMap::new();
+    for folder_id in folder_ids {
+        let count = read_cached_channel_listing(&db_pool, account_id, Some(folder_id))
+            .map(|files| files.len())
+            .unwrap_or(0);
+        counts.insert(folder_id, count);
+    }
+    Ok(counts)
+}
+
+/// Warm the durable listing cache for every channel after a sync. Channels
+/// that already have files are skipped; empty/unreconciled channels are
+/// fetched sequentially in the background so switching to them is instant.
+#[tauri::command]
+pub async fn cmd_prefetch_channel_listings(
+    folder_ids: Vec<i64>,
+    app: AppHandle,
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<usize, String> {
+    if CHANNEL_PREFETCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(0);
+    }
+
+    let result = async {
+        let client_opt = { state.client.lock().await.clone() };
+        #[cfg(debug_assertions)]
+        if client_opt.is_none() {
+            return Ok(0);
+        }
+        let client = client_opt.ok_or_else(|| "Client not connected".to_string())?;
+        let account_id = get_channel_listing_account_id(&client).await?;
+        let peer_cache = state.peer_cache.clone();
+        let active_client = state.client.clone();
+        let db_pool = db_pool.inner().clone();
+        let mut refreshed = 0usize;
+
+        for folder_id in folder_ids {
+            if read_cached_channel_listing(&db_pool, account_id, Some(folder_id))
+                .is_some_and(|files| !files.is_empty())
+            {
+                continue;
+            }
+
+            let current_client = active_client.lock().await.clone();
+            let current_account_id = match current_client {
+                Some(current) => current.get_me().await.ok().map(|user| user.raw.id()),
+                None => None,
+            };
+            if current_account_id != Some(account_id) {
+                break;
+            }
+
+            match get_files_from_telegram(
+                Some(folder_id),
+                client.clone(),
+                peer_cache.clone(),
+                db_pool.clone(),
+            )
+            .await
+            {
+                Ok(files) => {
+                    if let Err(error) =
+                        write_cached_channel_listing(&db_pool, account_id, Some(folder_id), &files)
+                    {
+                        log::warn!("Could not persist prefetched listing for {folder_id}: {error}");
+                    }
+                    let _ = app.emit("files-updated", listing_update(Some(folder_id), files));
+                    refreshed += 1;
+                }
+                Err(error) => {
+                    log::warn!("Background prefetch failed for channel {folder_id}: {error}")
+                }
+            }
+        }
+        Ok(refreshed)
+    }
+    .await;
+
+    CHANNEL_PREFETCH_IN_FLIGHT.store(false, Ordering::Release);
+    result
+}
+
+/// Rebuild shared-channel views from verified manifests found in channels this
+/// account already owns. The remote Drive registry is the primary source, but
+/// a new device can also reconstruct views that were created locally and never
+/// published because the cloud Drive index had a namespace collision.
+#[tauri::command]
+pub async fn cmd_discover_shared_channels_from_storage(
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<usize, String> {
+    // Manifest discovery walks thousands of documents over the same Telegram
+    // session a video player is streaming from. Defer it while playback runs;
+    // the next connection/refresh retries it.
+    if crate::server::playback_active() {
+        log::info!("Shared-channel discovery deferred while video playback is active");
+        return Ok(0);
+    }
+    let client_opt = { state.client.lock().await.clone() };
+    #[cfg(debug_assertions)]
+    if client_opt.is_none() {
+        return Ok(0);
+    }
+    let client = client_opt.ok_or_else(|| "Client not connected".to_string())?;
+
+    // Channel names live in the Drive directory index, not in file manifests.
+    // Parse the registry snapshot without applying its Drive folder tree.
+    let names: HashMap<String, String> = {
+        let peer = resolve_peer(&client, None, &state.peer_cache).await?;
+        let manifests =
+            crate::commands::drive_metadata::find_registry_manifests(&client, &peer).await?;
+        let mut names = HashMap::new();
+        for manifest in manifests {
+            for directory in manifest.directories {
+                if let Some(logical_id) = directory.backing_logical_channel_id {
+                    names.entry(logical_id).or_insert(directory.name);
+                }
+            }
+        }
+        log::info!(
+            "Shared-channel discovery has {} registry name(s)",
+            names.len()
+        );
+        names
+    };
+
+    let storages: Vec<(i64, String)> = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT backing_channel_id, logical_id FROM logical_channels
+                 WHERE role != 'drive_storage' AND backing_channel_id > 0",
+            )
+            .map_err(|error: sqlite::Error| error.to_string())?;
+        let mut storages = Vec::new();
+        while let sqlite::State::Row = stmt.next().map_err(|error| error.to_string())? {
+            storages.push((
+                stmt.read::<i64, _>(0).map_err(|error| error.to_string())?,
+                stmt.read::<String, _>(1)
+                    .map_err(|error| error.to_string())?,
+            ));
+        }
+        storages
+    };
+
+    #[derive(Default)]
+    struct Discovered {
+        created_at: i64,
+        manifests: Vec<crate::commands::logical_files::LogicalFileManifestV1>,
+    }
+
+    let mut created = 0usize;
+    for (storage_id, own_logical_id) in storages {
+        let peer = match resolve_peer(&client, Some(storage_id), &state.peer_cache).await {
+            Ok(peer) => peer,
+            Err(error) => {
+                log::warn!("Shared-channel discovery skipped storage {storage_id}: {error}");
+                continue;
+            }
+        };
+        let messages = match collect_channel_media_messages(
+            &client,
+            &peer,
+            tl::enums::MessagesFilter::InputMessagesFilterDocument,
+        )
+        .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                log::warn!("Shared-channel discovery could not scan storage {storage_id}: {error}");
+                continue;
+            }
+        };
+
+        log::info!(
+            "Shared-channel discovery scanning {} document(s) in storage {storage_id}",
+            messages.len()
+        );
+        let mut discovered: HashMap<String, Discovered> = HashMap::new();
+        for message in messages {
+            let Some(Media::Document(document)) = message.media() else {
+                continue;
+            };
+            let Some(file_id) =
+                crate::commands::logical_files::manifest_file_id(document.name(), message.text())
+            else {
+                continue;
+            };
+            let manifest = match crate::commands::logical_files::download_manifest(
+                &client,
+                &Media::Document(document),
+                Some(&file_id),
+                None,
+            )
+            .await
+            {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    log::warn!("Ignoring invalid shared-channel manifest {file_id}: {error}");
+                    continue;
+                }
+            };
+            if manifest.logical_channel_id == own_logical_id {
+                continue;
+            }
+            let entry = discovered
+                .entry(manifest.logical_channel_id.clone())
+                .or_default();
+            if entry.created_at == 0 {
+                entry.created_at = manifest.created_at;
+            } else {
+                entry.created_at = entry.created_at.min(manifest.created_at);
+            }
+            entry.manifests.push(manifest);
+        }
+
+        for (logical_id, found) in discovered {
+            let Some(name) = names.get(&logical_id).cloned() else {
+                log::warn!(
+                    "Shared-channel discovery found manifests for {logical_id} but no registry name"
+                );
+                continue;
+            };
+            let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+            let mut known = conn
+                .prepare("SELECT 1 FROM logical_channels WHERE logical_id = ?")
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            known
+                .bind((1, logical_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            if known.next().map_err(|error| error.to_string())? == sqlite::State::Row {
+                continue;
+            }
+            drop(known);
+
+            let mut channel_id = 0;
+            for _ in 0..32 {
+                let candidate = -((rand::random::<u64>() & ((1_u64 << 52) - 1)) as i64);
+                if candidate == 0 {
+                    continue;
+                }
+                let mut exists = conn
+                    .prepare("SELECT 1 FROM shared_channel_views WHERE channel_id = ?")
+                    .map_err(|error: sqlite::Error| error.to_string())?;
+                exists
+                    .bind((1, candidate))
+                    .map_err(|error| error.to_string())?;
+                let taken = exists.next().map_err(|error| error.to_string())? == sqlite::State::Row;
+                drop(exists);
+                if !taken {
+                    channel_id = candidate;
+                    break;
+                }
+            }
+            if channel_id == 0 {
+                return Err("Could not allocate a shared-channel identity".to_string());
+            }
+
+            let record = crate::commands::shared_channels::SharedChannelRecord {
+                channel_id,
+                logical_id: logical_id.clone(),
+                storage_channel_id: storage_id,
+                name,
+                created_at: found.created_at,
+                updated_at: found.created_at,
+                deleted_at: None,
+            };
+            crate::commands::shared_channels::apply_record(&conn, &record)?;
+            for manifest in &found.manifests {
+                crate::commands::logical_files::persist_manifest(&conn, manifest)?;
+            }
+            created += 1;
+        }
+    }
+
+    {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        crate::commands::shared_channels::refresh_aliases(&conn)?;
+    }
+    Ok(created)
+}
+
 async fn get_files_from_telegram(
     folder_id: Option<i64>,
     client: grammers_client::Client,
@@ -6669,6 +7685,14 @@ async fn get_files_from_telegram(
                     document.name(),
                     msg.text(),
                 ) || crate::drive_stream::is_drive_data_document(document.name(), msg.text())
+                    || crate::commands::poster_sync::is_poster_sync_document(
+                        document.name(),
+                        msg.text(),
+                    )
+                    || crate::commands::shared_channels::is_shared_views_document(
+                        document.name(),
+                        msg.text(),
+                    )
                 {
                     continue;
                 }
@@ -6922,6 +7946,12 @@ fn extract_search_files(msgs: &[tl::enums::Message]) -> Vec<FileMetadata> {
                             &doc_name, &m.message,
                         )
                         || crate::drive_stream::is_drive_data_document(&doc_name, &m.message)
+                        || crate::commands::poster_sync::is_poster_sync_document(
+                            &doc_name, &m.message,
+                        )
+                        || crate::commands::shared_channels::is_shared_views_document(
+                            &doc_name, &m.message,
+                        )
                     {
                         continue;
                     }
@@ -7014,6 +8044,291 @@ pub async fn cmd_search_global(
     Ok(files)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalSearchResult {
+    file: FileMetadata,
+    channel_id: Option<i64>,
+    channel_name: String,
+    folder_path: Option<String>,
+    source: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalSearchResponse {
+    results: Vec<UniversalSearchResult>,
+    live_failed: bool,
+    live_error: Option<String>,
+}
+
+fn universal_search_matches(
+    file: &FileMetadata,
+    folder_path: Option<&str>,
+    channel_name: &str,
+    query: &str,
+) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.len() < 3 {
+        return false;
+    }
+    [
+        file.name.as_str(),
+        file.stack_name.as_deref().unwrap_or(""),
+        folder_path.unwrap_or(""),
+        channel_name,
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(&needle))
+}
+
+/// Parse a `channel_file_listing_cache` key. `Some(None)` is Personal Vault;
+/// a malformed key yields `None` so stale or arbitrary entries are ignored.
+fn parse_universal_search_cache_key(key: &str) -> Option<Option<i64>> {
+    let mut parts = key.split(':');
+    if parts.next()? != "account" {
+        return None;
+    }
+    let account_id = parts.next()?;
+    if account_id.is_empty() || account_id.parse::<i64>().is_err() {
+        return None;
+    }
+    match parts.next()? {
+        "personal-vault" if parts.next().is_none() => Some(None),
+        "folder" => {
+            let folder_id = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            folder_id.parse::<i64>().ok().map(Some)
+        }
+        _ => None,
+    }
+}
+
+type UniversalSearchChannelMetadata = (HashMap<i64, String>, HashMap<String, String>, HashSet<i64>);
+
+fn universal_search_channel_metadata(
+    conn: &sqlite::Connection,
+) -> Result<UniversalSearchChannelMetadata, String> {
+    let mut channel_names = HashMap::new();
+    let mut known_folders = HashSet::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT fm.channel_id, COALESCE(lc.name, fm.name) AS name
+             FROM folder_metadata fm
+             LEFT JOIN logical_channels lc ON lc.backing_channel_id = fm.channel_id",
+        )
+        .map_err(|error| error.to_string())?;
+    while stmt.next().map_err(|error| error.to_string())? == sqlite::State::Row {
+        let channel_id = stmt
+            .read::<i64, _>("channel_id")
+            .map_err(|error| error.to_string())?;
+        let name = stmt
+            .read::<String, _>("name")
+            .map_err(|error| error.to_string())?;
+        channel_names.insert(channel_id, name);
+        known_folders.insert(channel_id);
+    }
+    drop(stmt);
+
+    let mut stmt = conn
+        .prepare("SELECT backing_channel_id, name FROM logical_channels")
+        .map_err(|error| error.to_string())?;
+    while stmt.next().map_err(|error| error.to_string())? == sqlite::State::Row {
+        let channel_id = stmt
+            .read::<i64, _>("backing_channel_id")
+            .map_err(|error| error.to_string())?;
+        let name = stmt
+            .read::<String, _>("name")
+            .map_err(|error| error.to_string())?;
+        known_folders.insert(channel_id);
+        channel_names.entry(channel_id).or_insert(name);
+    }
+    drop(stmt);
+
+    let mut paths = HashMap::new();
+    for channel_id in known_folders.iter().copied() {
+        let Some(logical_id) =
+            crate::commands::logical_channels::logical_channel_id_for_backing(conn, channel_id)?
+        else {
+            continue;
+        };
+        let channel_paths =
+            crate::commands::drive_metadata::drive_channel_file_paths(conn, &logical_id)?;
+        for (file_id, path) in channel_paths.file_paths {
+            paths.insert(file_id, path);
+        }
+    }
+    Ok((channel_names, paths, known_folders))
+}
+
+fn universal_search_cached_results(
+    db_pool: &DbConnection,
+    account_id: Option<i64>,
+    query: &str,
+) -> Result<Vec<UniversalSearchResult>, String> {
+    let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+    let (channel_names, paths, known_folders) = universal_search_channel_metadata(&conn)?;
+    let prefix = account_id.map(|id| format!("account:{id}:"));
+    let mut stmt = conn
+        .prepare("SELECT folder_key, files_json FROM channel_file_listing_cache")
+        .map_err(|error| error.to_string())?;
+    let mut results = Vec::new();
+
+    while stmt.next().map_err(|error| error.to_string())? == sqlite::State::Row {
+        let key = stmt
+            .read::<String, _>("folder_key")
+            .map_err(|error| error.to_string())?;
+        if prefix
+            .as_ref()
+            .is_some_and(|prefix| !key.starts_with(prefix))
+        {
+            continue;
+        }
+        let key_folder = match parse_universal_search_cache_key(&key) {
+            Some(folder_id) => folder_id,
+            None => continue,
+        };
+        if key_folder.is_some_and(|id| !known_folders.contains(&id)) {
+            continue;
+        }
+        let json = stmt
+            .read::<String, _>("files_json")
+            .map_err(|error| error.to_string())?;
+        let Ok(files) = serde_json::from_str::<Vec<FileMetadata>>(&json) else {
+            continue;
+        };
+        for file in files {
+            // A folder that is no longer in the TeraRelay registry must never
+            // leak into results, even if a stale cache entry still mentions it.
+            if file
+                .folder_id
+                .is_some_and(|id| !known_folders.contains(&id))
+            {
+                continue;
+            }
+            let channel_id = file.folder_id;
+            let channel_name = match channel_id {
+                Some(id) => channel_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "TeraRelay folder".to_string()),
+                None => "Personal Vault".to_string(),
+            };
+            let folder_path = file
+                .logical_file_id
+                .as_deref()
+                .and_then(|id| paths.get(id).cloned())
+                .or_else(|| paths.get(&file.id.to_string()).cloned());
+            if universal_search_matches(&file, folder_path.as_deref(), &channel_name, query) {
+                results.push(UniversalSearchResult {
+                    file,
+                    channel_id,
+                    channel_name,
+                    folder_path,
+                    source: "cache",
+                });
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<UniversalSearchResult> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for result in results {
+        let channel = result.channel_id.unwrap_or_default();
+        let logical_id = result.file.logical_file_id.clone();
+        let identity = logical_id
+            .clone()
+            .unwrap_or_else(|| result.file.id.to_string());
+        let id_key = format!("id:{channel}:{identity}");
+        // A cached copy carries a stable logical ID while the same Telegram
+        // message from live search only has its message ID. Only a result
+        // without a logical ID checks the content key, so distinct cached files
+        // that happen to share a name/size are never collapsed.
+        let content_key = format!(
+            "content:{channel}:{}:{}",
+            result.file.name, result.file.size
+        );
+        if seen.contains(&id_key) || (logical_id.is_none() && seen.contains(&content_key)) {
+            continue;
+        }
+        seen.insert(id_key);
+        seen.insert(content_key);
+        deduped.push(result);
+    }
+    deduped
+}
+
+fn universal_search_finalize(results: Vec<UniversalSearchResult>) -> Vec<UniversalSearchResult> {
+    let mut results = universal_search_dedupe(results);
+    results.truncate(100);
+    results
+}
+
+/// Universal search is deliberately cache-only: Telegram global search would
+/// surface arbitrary chats and files that are not part of this TeraRelay
+/// library. There is no live failure state because no live search is attempted.
+fn universal_search_response(
+    db_pool: &DbConnection,
+    account_id: Option<i64>,
+    query: &str,
+) -> Result<UniversalSearchResponse, String> {
+    let query = query.trim();
+    if query.len() < 3 {
+        return Ok(UniversalSearchResponse {
+            results: Vec::new(),
+            live_failed: false,
+            live_error: None,
+        });
+    }
+    match universal_search_cached_results(db_pool, account_id, query) {
+        Ok(results) => Ok(UniversalSearchResponse {
+            results: universal_search_finalize(results),
+            live_failed: false,
+            live_error: None,
+        }),
+        Err(error) => {
+            log::warn!("Universal cached search failed: {error}");
+            Ok(UniversalSearchResponse {
+                results: Vec::new(),
+                live_failed: false,
+                live_error: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_search_universal(
+    query: String,
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<UniversalSearchResponse, String> {
+    let query = query.trim().to_string();
+    if query.len() < 3 {
+        return Ok(UniversalSearchResponse {
+            results: Vec::new(),
+            live_failed: false,
+            live_error: None,
+        });
+    }
+
+    let client_opt = { state.client.lock().await.clone() };
+    let account_id = match client_opt.as_ref() {
+        Some(client) => get_channel_listing_account_id(client).await.ok(),
+        None => channel_listing_account_id_cache()
+            .lock()
+            .ok()
+            .and_then(|cached| *cached),
+    };
+
+    universal_search_response(&db_pool, account_id, &query)
+}
+
 /// Read cloud file manifests before assigning a new local logical-channel ID.
 /// Restrict new-device bootstrap to bounded history and validate downloaded
 /// manifests, never trusting a filename or channel title as identity proof.
@@ -7031,16 +8346,22 @@ async fn recover_channel_manifests(
 > {
     let mut logical_id: Option<String> = None;
     let mut manifests = Vec::new();
-    let mut messages = client.iter_messages(peer).limit(max_messages + 1);
+    // Manifests are documents. Telegram's filtered document search skips all
+    // text-only history, which makes fresh-device recovery fast enough to run
+    // during a normal channel sync instead of stalling the app for minutes.
+    let mut messages = collect_channel_media_messages(
+        client,
+        peer,
+        tl::enums::MessagesFilter::InputMessagesFilterDocument,
+    )
+    .await?;
+    if messages.len() > max_messages {
+        return Err(format!(
+            "Channel recovery exceeded {max_messages} Telegram documents. Existing storage is unchanged; retry recovery with a larger history window."
+        ));
+    }
     let mut seen = std::collections::HashSet::new();
-    let mut scanned = 0usize;
-    while let Some(message) = messages.next().await.map_err(|e| e.to_string())? {
-        scanned += 1;
-        if scanned > max_messages {
-            return Err(format!(
-                "Channel recovery exceeded {max_messages} Telegram messages. Existing storage is unchanged; retry recovery with a larger history window."
-            ));
-        }
+    for message in messages.drain(..) {
         let Some(Media::Document(document)) = message.media() else {
             continue;
         };
@@ -7372,6 +8693,24 @@ pub async fn cmd_scan_folders(
         cache_len
     );
 
+    let discovered_channels: std::collections::HashSet<i64> = folders
+        .iter()
+        .filter(|folder| folder.id > 0)
+        .map(|folder| folder.id)
+        .collect();
+    for storage_id in &discovered_channels {
+        if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+            &client,
+            state.inner(),
+            db_pool.inner(),
+            *storage_id,
+        )
+        .await
+        {
+            log::warn!("Shared list sync skipped for {storage_id}: {error}");
+        }
+    }
+
     // Bootstrap the verified remote IDs *before* the normal folder enrichment
     // creates any local placeholder IDs. Use one savepoint per channel so a
     // malformed manifest cannot partially replace valid local metadata.
@@ -7407,16 +8746,13 @@ pub async fn cmd_scan_folders(
             }
         }
     }
-    // Add first-class shared-storage channels only when their real backing
-    // Telegram channel was seen in this scan. Unknown/deleted parents are not
-    // silently presented as usable channels.
-    let discovered_owners: std::collections::HashSet<i64> = folders
-        .iter()
-        .filter(|folder| folder.id > 0 && folder.role.as_deref() == Some("owner"))
-        .map(|folder| folder.id)
-        .collect();
+    // Add first-class shared-storage channels when their backing Telegram
+    // channel was seen in this scan, regardless of whether this account is the
+    // creator or a member. A shared view can be backed by a channel that the
+    // local account joined, and hiding it there made channels disappear after
+    // signing in on a second device.
     for view in crate::commands::shared_channels::records(&conn)? {
-        if view.deleted_at.is_none() && discovered_owners.contains(&view.storage_channel_id) {
+        if view.deleted_at.is_none() && discovered_channels.contains(&view.storage_channel_id) {
             folders.push(FolderMetadata {
                 id: view.channel_id,
                 parent_id: None,
@@ -7425,7 +8761,13 @@ pub async fn cmd_scan_folders(
                 is_public: false,
                 group_id: None,
                 display_order: 0,
-                role: Some("owner".into()),
+                role: crate::commands::logical_channels::role_for_backing_channel(
+                    &conn,
+                    view.channel_id,
+                )
+                .ok()
+                .flatten()
+                .or(Some("member".to_string())),
             });
         }
     }
@@ -9749,11 +11091,15 @@ pub async fn cmd_upload_from_url(
 mod split_tests {
     use super::{
         account_tier_for_verified_flag, adapt_download_lanes, adapt_upload_parallelism,
+        boost_connect_retry_delay, boost_download_connection_limit, boost_transport_label,
         checked_upload_part_count, clean_file_uri, ordered_part_ids, parse_part_name,
         split_part_caption, split_part_name, telegram_upload_chunk_size, upload_media_kind,
         upload_part_size_for_account, upload_pool_plan, upload_similarity_key,
-        BOOST_RAW_DOWNLOAD_CHUNK_SIZE, PREMIUM_SPLIT_PART_SIZE, SPLIT_PART_SIZE,
-        UPLOAD_MAIN_SINGLE_WORKERS, UPLOAD_PART_WORKERS,
+        BOOST_DOWNLOAD_ADAPT_CHUNKS, BOOST_DOWNLOAD_CONNECT_ATTEMPTS,
+        BOOST_DOWNLOAD_CONNECT_RETRY_DELAY, BOOST_DOWNLOAD_CONNECT_TIMEOUT,
+        BOOST_DOWNLOAD_INITIAL_LANES, BOOST_DOWNLOAD_MAX_LANES, BOOST_DOWNLOAD_POOL_DEADLINE,
+        BOOST_DOWNLOAD_WORKERS, BOOST_RAW_DOWNLOAD_CHUNK_SIZE, PREMIUM_SPLIT_PART_SIZE,
+        SPLIT_PART_SIZE, UPLOAD_MAIN_SINGLE_WORKERS, UPLOAD_PART_WORKERS,
     };
     use std::collections::HashMap;
 
@@ -9847,18 +11193,66 @@ mod split_tests {
     }
 
     #[test]
+    fn boost_transport_labels_distinguish_raw_lanes_from_fallback() {
+        assert_eq!(boost_transport_label(true), "boost-raw");
+        assert_eq!(boost_transport_label(false), "boost-shared");
+    }
+
+    #[test]
+    fn boost_download_lane_retries_are_bounded() {
+        assert_eq!(BOOST_DOWNLOAD_CONNECT_ATTEMPTS, 3);
+        assert_eq!(BOOST_DOWNLOAD_CONNECT_TIMEOUT.as_secs(), 8);
+        assert_eq!(BOOST_DOWNLOAD_POOL_DEADLINE.as_secs(), 25);
+        assert_eq!(
+            boost_connect_retry_delay("FLOOD_WAIT_4"),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            boost_connect_retry_delay("connection reset by peer"),
+            BOOST_DOWNLOAD_CONNECT_RETRY_DELAY
+        );
+        assert_eq!(
+            boost_connect_retry_delay("FLOOD_WAIT_99"),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn boost_download_defaults_match_github_main_and_adapt_lanes() {
+        assert_eq!(BOOST_DOWNLOAD_WORKERS, 4);
+        assert_eq!(BOOST_DOWNLOAD_INITIAL_LANES, 4);
+        assert_eq!(BOOST_DOWNLOAD_MAX_LANES, 8);
+        assert_eq!(boost_download_connection_limit(), BOOST_DOWNLOAD_MAX_LANES);
+        assert_eq!(BOOST_DOWNLOAD_ADAPT_CHUNKS, 32);
+        assert_eq!(adapt_download_lanes(4, 8, None, 10.0), 5);
+        assert_eq!(adapt_download_lanes(7, 8, Some(10.0), 11.0), 8);
+        assert_eq!(adapt_download_lanes(6, 8, Some(10.0), 8.0), 5);
+    }
+
+    #[test]
     fn boost_raw_download_chunk_satisfies_telegram_and_grammers_limits() {
         // This pinned Grammers revision rejects any decoded inner MTProto
         // message at or above 1,044,448 bytes. upload.getFile wraps the file
         // bytes in rpc_result/upload.file TL framing, so a full 1 MiB payload
         // can panic the receiver before TeraRelay gets an ordinary RPC error.
-        // With precise=false Telegram additionally requires 1 MiB to be
-        // evenly divisible by limit, otherwise upload.getFile returns LIMIT_INVALID.
+        // With precise=false Telegram additionally requires the 1 MiB download
+        // window to be evenly divisible by limit, so 512 KiB is the largest
+        // accepted stride below the decoder ceiling.
         const GRAMMERS_MAX_INNER_MESSAGE_SIZE: i32 = 1_044_448;
         const TELEGRAM_DOWNLOAD_WINDOW: i32 = 1024 * 1024;
         const { assert!(BOOST_RAW_DOWNLOAD_CHUNK_SIZE < GRAMMERS_MAX_INNER_MESSAGE_SIZE) };
+        assert_eq!(BOOST_RAW_DOWNLOAD_CHUNK_SIZE, 512 * 1024);
         assert_eq!(BOOST_RAW_DOWNLOAD_CHUNK_SIZE % (4 * 1024), 0);
         assert_eq!(TELEGRAM_DOWNLOAD_WINDOW % BOOST_RAW_DOWNLOAD_CHUNK_SIZE, 0);
+        let source = include_str!("fs.rs")
+            .rsplit_once("#[cfg(test)]\nmod split_tests")
+            .unwrap()
+            .0
+            .to_string();
+        assert!(
+            source.contains("precise: false") && !source.contains("precise: true"),
+            "raw Boost chunks must use the Telegram-accepted 1 MiB window"
+        );
     }
 
     #[test]
@@ -10235,5 +11629,293 @@ mod split_tests {
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), size);
 
         let _ = tokio::fs::remove_file(&path).await;
+    }
+}
+
+#[cfg(test)]
+mod android_path_tests {
+    use super::clean_android_path;
+
+    #[test]
+    fn preserves_content_uri_permissions() {
+        let uri = "content://com.android.providers.downloads.documents/document/raw%3A%2Fstorage%2Femulated%2F0%2FDownload%2Ftest.txt";
+        assert_eq!(clean_android_path(uri), uri);
+    }
+
+    #[test]
+    fn normalizes_legacy_raw_and_file_paths() {
+        assert_eq!(
+            clean_android_path("raw%3A%2Fstorage%2Ftest.txt"),
+            "/storage/test.txt"
+        );
+        assert_eq!(
+            clean_android_path("file:///storage/test.txt"),
+            "/storage/test.txt"
+        );
+    }
+}
+
+#[cfg(test)]
+mod universal_search_tests {
+    use super::*;
+
+    fn file(name: &str) -> FileMetadata {
+        file_with_id(1, name)
+    }
+
+    fn file_with_id(id: i64, name: &str) -> FileMetadata {
+        FileMetadata {
+            id,
+            folder_id: Some(7),
+            name: name.to_string(),
+            size: 10,
+            mime_type: None,
+            file_ext: None,
+            created_at: String::new(),
+            icon_type: "file".to_string(),
+            is_split: false,
+            logical_file_id: None,
+            stack_id: None,
+            stack_name: None,
+            stack_version_count: 0,
+            stack_label: None,
+        }
+    }
+
+    fn result(id: i64, identity: &str, source: &'static str) -> UniversalSearchResult {
+        let mut file = file_with_id(id, "result.mkv");
+        file.logical_file_id = Some(identity.to_string());
+        UniversalSearchResult {
+            file,
+            channel_id: Some(7),
+            channel_name: "Movies".to_string(),
+            folder_path: None,
+            source,
+        }
+    }
+
+    fn universal_search_test_db() -> DbConnection {
+        let conn = sqlite::open(":memory:").unwrap();
+        conn.execute(
+            "CREATE TABLE folder_metadata (
+                channel_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE logical_channels (
+                logical_id TEXT PRIMARY KEY,
+                backing_channel_id INTEGER NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'owner',
+                storage_version INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                joined_at INTEGER NOT NULL
+            );
+            CREATE TABLE logical_files (
+                file_id TEXT PRIMARY KEY,
+                logical_channel_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'complete'
+            );
+            CREATE TABLE channel_file_listing_cache (
+                folder_key TEXT PRIMARY KEY NOT NULL,
+                files_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        Arc::new(Mutex::new(conn))
+    }
+
+    fn universal_search_command_source() -> &'static str {
+        const SOURCE: &str = include_str!("fs.rs");
+        let start = SOURCE
+            .find("pub async fn cmd_search_universal")
+            .expect("universal search command must exist");
+        let end = SOURCE[start..]
+            .find("/// Read cloud file manifests before assigning")
+            .expect("universal search command must have a following marker")
+            + start;
+        &SOURCE[start..end]
+    }
+
+    #[test]
+    fn universal_search_cache_key_parses_folder_and_personal_vault() {
+        assert_eq!(
+            parse_universal_search_cache_key("account:1001:folder:42"),
+            Some(Some(42))
+        );
+        assert_eq!(
+            parse_universal_search_cache_key("account:1001:personal-vault"),
+            Some(None)
+        );
+        assert_eq!(
+            parse_universal_search_cache_key("account:-7:folder:-1186739962237388"),
+            Some(Some(-1186739962237388))
+        );
+    }
+
+    #[test]
+    fn universal_search_cache_key_rejects_malformed_keys() {
+        for key in [
+            "",
+            "folder:42",
+            "account:1001",
+            "account::folder:42",
+            "account:1001:folder:",
+            "account:1001:folder:abc",
+            "account:1001:folder:42:extra",
+            "account:1001:personal-vault:extra",
+            "account:1001:Personal-Vault",
+            "account:1001:unknown:42",
+            "account:1001:folder:42 ",
+        ] {
+            assert_eq!(parse_universal_search_cache_key(key), None, "key: {key}");
+        }
+    }
+
+    #[test]
+    fn universal_search_cached_results_only_include_current_terarelay_folders() {
+        let db = universal_search_test_db();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO folder_metadata (channel_id, name) VALUES (42, 'Movies')")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO logical_channels (logical_id, backing_channel_id, name, role, storage_version, created_at, joined_at)
+                 VALUES ('logical-77', 77, 'Music', 'owner', 1, 0, 0)",
+            )
+            .unwrap();
+        }
+
+        let known_folder = FileMetadata {
+            folder_id: Some(42),
+            ..file_with_id(1, "avatar-known.mkv")
+        };
+        let logical_only = FileMetadata {
+            folder_id: Some(77),
+            ..file_with_id(2, "avatar-logical.mkv")
+        };
+        let stale_folder = FileMetadata {
+            folder_id: Some(9999),
+            ..file_with_id(3, "avatar-stale.mkv")
+        };
+        let personal_vault = FileMetadata {
+            folder_id: None,
+            ..file_with_id(4, "avatar-vault.mkv")
+        };
+        write_cached_channel_listing(&db, 1001, Some(42), &[known_folder]).unwrap();
+        write_cached_channel_listing(&db, 1001, Some(77), &[logical_only]).unwrap();
+        write_cached_channel_listing(&db, 1001, Some(9999), &[stale_folder]).unwrap();
+        write_cached_channel_listing(&db, 1001, None, &[personal_vault]).unwrap();
+
+        let results = universal_search_cached_results(&db, Some(1001), "avatar").unwrap();
+        let names = results
+            .iter()
+            .map(|result| result.file.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["avatar-known.mkv", "avatar-logical.mkv", "avatar-vault.mkv"]
+        );
+        assert!(results.iter().all(|result| result.source == "cache"));
+        assert!(results
+            .iter()
+            .all(|result| result.channel_name != "Unfiled files"));
+    }
+
+    #[test]
+    fn universal_search_response_is_cache_only_without_live_failure() {
+        let db = universal_search_test_db();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO folder_metadata (channel_id, name) VALUES (42, 'Movies')")
+                .unwrap();
+        }
+        let cached = FileMetadata {
+            folder_id: Some(42),
+            ..file_with_id(1, "avatar.mkv")
+        };
+        write_cached_channel_listing(&db, 1001, Some(42), &[cached]).unwrap();
+
+        // No Telegram client is provided and no live search is attempted, so a
+        // Telegram error cannot affect this response.
+        let response = universal_search_response(&db, Some(1001), "avatar").unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results.iter().all(|r| r.source == "cache"));
+        assert!(!response.live_failed);
+        assert_eq!(response.live_error, None);
+    }
+
+    #[test]
+    fn universal_search_command_has_no_telegram_global_fallback() {
+        let command = universal_search_command_source();
+        assert!(!command.contains("SearchGlobal"));
+        assert!(!command.contains("source: \"telegram\""));
+        assert!(!command.contains("live_failed = true"));
+    }
+
+    #[test]
+    fn universal_search_matches_name_path_stack_and_channel_case_insensitively() {
+        assert!(universal_search_matches(
+            &file("Avatar.MKV"),
+            None,
+            "Movies",
+            "avatar"
+        ));
+        assert!(universal_search_matches(
+            &file("notes.txt"),
+            Some("Season 01/Extras"),
+            "Movies",
+            "extras"
+        ));
+        let mut stacked = file("episode.mkv");
+        stacked.stack_name = Some("Firefly".to_string());
+        assert!(universal_search_matches(
+            &stacked, None, "Movies", "FIREFLY"
+        ));
+        assert!(universal_search_matches(
+            &file("notes.txt"),
+            None,
+            "Movie Archive",
+            "archive"
+        ));
+        assert!(!universal_search_matches(
+            &file("notes.txt"),
+            Some("Season 01"),
+            "Movies",
+            "avatar"
+        ));
+    }
+
+    #[test]
+    fn universal_search_finalize_prefers_cached_result_for_same_identity() {
+        let results = vec![
+            result(1, "logical-a", "cache"),
+            result(1, "logical-a", "telegram"),
+            result(2, "logical-b", "telegram"),
+        ];
+        let finalized = universal_search_finalize(results);
+        assert_eq!(finalized.len(), 2);
+        assert_eq!(finalized[0].source, "cache");
+        assert_eq!(finalized[1].source, "telegram");
+    }
+
+    #[test]
+    fn universal_search_finalize_drops_live_duplicate_of_cached_file() {
+        let cached = result(1, "logical-a", "cache");
+        let mut live = result(1, "unused", "telegram");
+        live.file.logical_file_id = None;
+        let other = result(2, "logical-b", "telegram");
+        let finalized = universal_search_finalize(vec![cached, live, other]);
+        assert_eq!(finalized.len(), 2);
+        assert_eq!(finalized[0].source, "cache");
+        assert_eq!(finalized[1].source, "telegram");
+    }
+
+    #[test]
+    fn universal_search_finalize_caps_results_at_100() {
+        let results = (0..105)
+            .map(|id| result(id, &format!("logical-{id}"), "cache"))
+            .collect();
+        assert_eq!(universal_search_finalize(results).len(), 100);
     }
 }

@@ -10,6 +10,7 @@ import { ErrorBoundary } from "./components/shared/ErrorBoundary";
 import { TeraRelayBrand } from "./components/shared/TeraRelayBrand";
 import { useDeviceContinuity } from "./hooks/useDeviceContinuity";
 import { usePlatform } from "./hooks/usePlatform";
+import { resetSessionSyncState } from "./hooks/useTelegramConnection";
 import "./App.css";
 import "./NeutralDesktop.css";
 
@@ -30,7 +31,13 @@ import { TransferMethodProvider } from "./context/TransferMethodContext";
 import { UploadSuggestionProvider } from "./context/UploadSuggestionContext";
 import { useTranslation } from "react-i18next";
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      refetchOnWindowFocus: false,
+    },
+  },
+});
 
 type AuthStatus = "loading" | "restoring" | "authenticated" | "unauthenticated";
 
@@ -56,6 +63,7 @@ function AppContent() {
 
   const handleLogout = () => {
     // Cancel in-flight queries and discard account data before another login.
+    resetSessionSyncState();
     queryClient.clear();
     setAuthStatus("unauthenticated");
   };
@@ -182,7 +190,7 @@ function AppContent() {
     if (authStatus !== "restoring" || sessionRecoveryDetail) return;
     const timer = window.setTimeout(() => {
       setSessionRecoveryDetail("Connecting is taking longer than usual. Your saved login is preserved; you can keep waiting or retry.");
-    }, 8_000);
+    }, 25_000);
     return () => window.clearTimeout(timer);
   }, [authStatus, sessionRecoveryDetail, sessionRetryGeneration]);
 
@@ -216,6 +224,10 @@ function AppContent() {
     if (continuity.securityError && !continuitySecurityNotifiedRef.current) {
       continuitySecurityNotifiedRef.current = true;
       toast.warning('TeraRelay cloud metadata is available, but secure Drive key storage could not be checked on this device. Encrypted Drive contents stay locked until secure storage is available.');
+    }
+
+    if (continuity.phase === 'ready' && continuityWarningNotifiedRef.current) {
+      continuityWarningNotifiedRef.current = false;
     }
 
     if (

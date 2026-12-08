@@ -1,42 +1,50 @@
 import { useState, useEffect } from 'react';
 
+let networkProbe: Promise<boolean> | null = null;
+
+function checkNetworkAvailability(): Promise<boolean> {
+    if (!networkProbe) {
+        networkProbe = import('@tauri-apps/api/core')
+            .then(({ invoke }) => invoke<boolean>('cmd_is_network_available'))
+            .finally(() => { networkProbe = null; });
+    }
+    return networkProbe;
+}
+
 /**
- * Network detection for Tauri apps using lightweight backend check
- * 
- * Uses cmd_is_network_available which does a simple TCP connection test
- * to Telegram servers without using grammers (avoids stack overflow).
- * 
- * Polls every 10 seconds - very lightweight (~2ms per check).
+ * Network detection for Tauri apps using the native Telegram TCP probe.
+ *
+ * Polls every 10 seconds while visible. Slow VPN probes are allowed to finish,
+ * but all hook instances share one in-flight check.
  */
 export function useNetworkStatus() {
     const [isOnline, setIsOnline] = useState(true);
 
     useEffect(() => {
         let interval: ReturnType<typeof setInterval> | null = null;
+        let removeVisible = () => {};
+        let disposed = false;
 
-        // Import Tauri invoke
-        import('@tauri-apps/api/core').then(({ invoke }) => {
-            // Check network status
-            const checkNetwork = async () => {
-                try {
-                    // Use the lightweight TCP check (no grammers involved)
-                    const available = await invoke<boolean>('cmd_is_network_available');
-                    setIsOnline(available);
-                } catch (error) {
-                    // If the command fails, assume offline
-                    setIsOnline(false);
-                }
-            };
+        const checkNetwork = async () => {
+            if (disposed || document.hidden) return;
+            try {
+                const available = await checkNetworkAvailability();
+                if (!disposed) setIsOnline(available);
+            } catch {
+                if (!disposed) setIsOnline(false);
+            }
+        };
 
-            // Initial check
-            checkNetwork();
-
-            // Poll every 10 seconds (very lightweight, ~2ms per check)
-            interval = setInterval(checkNetwork, 10000);
-        });
+        void checkNetwork();
+        interval = setInterval(() => { void checkNetwork(); }, 10000);
+        const onVisible = () => { if (!document.hidden) void checkNetwork(); };
+        document.addEventListener('visibilitychange', onVisible);
+        removeVisible = () => document.removeEventListener('visibilitychange', onVisible);
 
         return () => {
+            disposed = true;
             if (interval) clearInterval(interval);
+            removeVisible();
         };
     }, []);
 

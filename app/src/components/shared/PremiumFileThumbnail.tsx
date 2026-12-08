@@ -89,8 +89,9 @@ export function PremiumFileThumbnail({
                 className || '',
             ].join(' ')}
             onClick={(event) => {
+                if (!onOpen) return;
                 event.stopPropagation();
-                onOpen?.();
+                onOpen();
             }}
             title="Open file"
             aria-label={'Open ' + file.name}

@@ -132,13 +132,13 @@ export function JoinChannelModal({ open, onClose, onJoin }: Props) {
                             }}
                             rows={4}
                             spellCheck={false}
-                            placeholder="terarelay://join/..."
+                            placeholder="https://t.me/... or https://t.me/addlist/..."
                             className="tr-modal-input w-full resize-none px-3.5 py-3 text-sm font-mono placeholder:text-telegram-subtext/50"
                         />
                     </div>
 
                     <div className="tr-modal-note">
-                        You’ll join with your current Telegram account. After joining, the channel’s files will appear here automatically.
+                        Paste one channel link, or a t.me/addlist folder link to join every channel in that folder. A single channel link still joins only that channel.
                     </div>
 
                     {error && (

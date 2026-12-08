@@ -1839,11 +1839,9 @@ mod desktop {
     #[cfg(target_os = "linux")]
     const TTL: Duration = Duration::from_secs(1);
     const CACHE_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
-    // Keep eight complete encrypted 16 MiB windows plus modest framing.
-    // The previous ~32 MiB budget could evict the next VLC window while the
-    // decoder was still filling its buffer. This is a rolling read cache,
-    // NOT a movie download; TDLib's separate cache limit stays unchanged.
-    const CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024 + 32 * 4096;
+    // Use the same budget as idle cache maintenance. This is a rolling
+    // read cache, NOT a movie download; TDLib's separate cache stays unchanged.
+    const CACHE_MAX_BYTES: u64 = crate::cache_cleanup::DRIVE_CACHE_BYTES;
 
     /// Coalesce competing foreground and read-ahead misses for the SAME
     /// immutable cache window. Different windows can still fetch in parallel.

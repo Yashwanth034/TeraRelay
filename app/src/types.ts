@@ -60,8 +60,9 @@ export interface TeraChannelInviteInfo {
 
 export interface JoinChannelResult {
     folder: TelegramFolder;
+    folders?: TelegramFolder[];
     logical_id: string;
-    role: 'member';
+    role: 'owner' | 'member';
     already_joined: boolean;
 }
 
@@ -332,4 +333,99 @@ export interface RichMediaMetadata {
     container: string | null;
     audio_tracks: MediaTrackInfo[];
     subtitle_tracks: MediaTrackInfo[];
+}
+
+// ── Local movie/TV poster metadata ───────────────────────────────────
+
+/** A stable, local-only reference sent to the poster commands. No Telegram write. */
+export interface MediaFileRefPayload {
+    clientKey: string;
+    logicalFileId?: string | null;
+    stackId?: string | null;
+    folderId?: number | null;
+    messageId?: number | null;
+    name: string;
+    size: number;
+}
+
+export type MediaType = 'movie' | 'tv';
+
+export interface MediaMetadata {
+    mediaKey: string;
+    mediaType: MediaType;
+    title: string;
+    originalTitle?: string | null;
+    year?: number | null;
+    season?: number | null;
+    episode?: number | null;
+    overview?: string | null;
+    posterPath?: string | null;
+    backdropPath?: string | null;
+    genres: string[];
+    runtimeMinutes?: number | null;
+    rating?: number | null;
+    voteCount?: number | null;
+    tmdbId?: number | null;
+    matchState: 'auto' | 'manual' | 'custom';
+    matchConfidence?: number | null;
+    updatedAt: number;
+}
+
+export interface MediaMetadataMatch {
+    clientKey: string;
+    metadata: MediaMetadata;
+}
+
+export type ChannelMediaMode = 'movies' | 'mixed' | 'personal';
+
+export interface ChannelMediaSettings {
+    channelId: number;
+    mode: ChannelMediaMode;
+    autoMatch: boolean;
+    viewSort?: string;
+}
+
+export interface FetchPostersResult {
+    matched: number;
+    skipped: number;
+    failed: number;
+    errors: string[];
+    matches: MediaMetadataMatch[];
+}
+
+export interface TmdbKeyStatus {
+    available: boolean;
+    hasKey: boolean;
+    source: 'env' | 'keyring' | 'none';
+}
+
+export interface TmdbSearchResult {
+    tmdbId: number;
+    mediaType: MediaType;
+    title: string;
+    originalTitle?: string | null;
+    year?: number | null;
+    overview?: string | null;
+    posterUrl?: string | null;
+    backdropUrl?: string | null;
+    rating?: number | null;
+    voteCount?: number | null;
+}
+
+export type PosterArtworkKind = 'poster' | 'posterLarge' | 'backdrop' | 'backdropLarge';
+
+/** Shared poster snapshot state stored in the content channel's hidden Telegram messages. */
+export interface PosterSyncStatus {
+    configured: boolean;
+    enabled: boolean;
+    role: string;
+    sourceChannelId: number;
+    posterChannelId?: number | null;
+    channelLocal: boolean;
+    revision: number;
+    contentHash?: string | null;
+    itemCount: number;
+    state: string;
+    lastError?: string | null;
+    lastSyncedAt?: number | null;
 }

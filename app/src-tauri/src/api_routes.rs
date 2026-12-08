@@ -50,7 +50,9 @@ fn json_error(code: &str, message: &str, status: u16) -> HttpResponse {
             message: message.to_string(),
         },
     };
-    HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap()).json(body)
+    let status_code = actix_web::http::StatusCode::from_u16(status)
+        .unwrap_or(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR);
+    HttpResponse::build(status_code).json(body)
 }
 
 // Telegram's iterator can return clean EOF after fewer bytes than a
@@ -957,25 +959,25 @@ async fn api_list_files(
 
     for file in paginated_files {
         let mut map = serde_json::Map::new();
-        let include_all = fields_list.is_none();
-        let fields = fields_list.as_ref();
+        let fields = fields_list.as_deref();
+        let has_field = |name: &str| fields.is_none_or(|list| list.iter().any(|item| item == name));
 
-        if include_all || fields.unwrap().contains(&"id".to_string()) {
+        if has_field("id") {
             map.insert("id".to_string(), serde_json::json!(file.id));
         }
-        if include_all || fields.unwrap().contains(&"folder_id".to_string()) {
+        if has_field("folder_id") {
             map.insert("folder_id".to_string(), serde_json::json!(file.folder_id));
         }
-        if include_all || fields.unwrap().contains(&"name".to_string()) {
+        if has_field("name") {
             map.insert("name".to_string(), serde_json::json!(file.name));
         }
-        if include_all || fields.unwrap().contains(&"size".to_string()) {
+        if has_field("size") {
             map.insert("size".to_string(), serde_json::json!(file.size));
         }
-        if include_all || fields.unwrap().contains(&"mime_type".to_string()) {
+        if has_field("mime_type") {
             map.insert("mime_type".to_string(), serde_json::json!(file.mime_type));
         }
-        if include_all || fields.unwrap().contains(&"created_at".to_string()) {
+        if has_field("created_at") {
             map.insert("created_at".to_string(), serde_json::json!(file.created_at));
         }
 

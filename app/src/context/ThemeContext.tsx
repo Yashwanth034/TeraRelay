@@ -1,8 +1,15 @@
 import { createContext, useContext, useState, ReactNode, useLayoutEffect, useCallback } from 'react';
 import { CustomTheme, applyTheme as applyThemeToDOM, removeCustomTheme as removeCustomThemeFromDOM } from '../theme/themeEngine';
 import { BUILTIN_THEMES } from '../theme/presets';
+import {
+  isThemeToggleEnabled,
+  resolveActiveCustomThemeId,
+  resolveInitialTheme,
+  type ThemeMode,
+} from '../theme/themeMode';
+import { isMobilePlatform } from '../utils';
 
-type Theme = 'light' | 'dark';
+type Theme = ThemeMode;
 
 interface ThemeContextType {
     theme: Theme;
@@ -40,13 +47,13 @@ function safeTrySet(key: string, value: string): void {
 // Get initial theme synchronously to prevent flash
 function getInitialTheme(): Theme {
     if (typeof window !== 'undefined') {
-        const saved = safeTryGet('theme') as Theme | null;
-        if (saved === 'light' || saved === 'dark') return saved;
-        if (window.matchMedia('(prefers-color-scheme: light)').matches) {
-            return 'light';
-        }
+        return resolveInitialTheme({
+            isMobile: isMobilePlatform,
+            saved: safeTryGet('theme') as Theme | null,
+            prefersLight: window.matchMedia('(prefers-color-scheme: light)').matches,
+        });
     }
-    return 'dark';
+    return resolveInitialTheme({ isMobile: isMobilePlatform, saved: null, prefersLight: false });
 }
 
 // Apply theme to DOM immediately
@@ -85,23 +92,29 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const [theme, setThemeState] = useState<Theme>(getInitialTheme);
     const [userThemes, setUserThemes] = useState<CustomTheme[]>(() => loadUserThemes());
     const [activeCustomThemeId, setActiveCustomThemeIdState] = useState<string | null>(
-        () => safeTryGet('active-custom-theme-id')
+        () => resolveActiveCustomThemeId(isMobilePlatform, safeTryGet('active-custom-theme-id'))
     );
 
     // All available themes: builtins + user-created
     const allThemes = [...BUILTIN_THEMES, ...userThemes];
 
-    // Apply base theme to DOM
+    // Apply base theme to DOM. Mobile is dark-only, so saved light/custom
+    // preferences are ignored there while desktop keeps its behavior.
     useLayoutEffect(() => {
-        if (!activeCustomThemeId) {
+        if (isMobilePlatform || !activeCustomThemeId) {
             removeCustomThemeFromDOM();
-            applyBaseTheme(theme);
         }
-        safeTrySet('theme', theme);
+        applyBaseTheme(isMobilePlatform ? 'dark' : theme);
+        if (!isMobilePlatform) safeTrySet('theme', theme);
     }, [theme, activeCustomThemeId]);
 
-    // Apply custom theme to DOM
+    // Apply custom theme to DOM (desktop only).
     useLayoutEffect(() => {
+        if (isMobilePlatform) {
+            removeCustomThemeFromDOM();
+            applyBaseTheme('dark');
+            return;
+        }
         if (activeCustomThemeId) {
             const found = allThemes.find(t => t.id === activeCustomThemeId);
             if (found) {
@@ -117,6 +130,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }, [activeCustomThemeId, allThemes, theme]);
 
     const toggleTheme = useCallback(() => {
+        if (!isThemeToggleEnabled(isMobilePlatform)) return;
         if (activeCustomThemeId) {
             // Deactivate custom theme, toggle to opposite base mode
             const activeTheme = allThemes.find(t => t.id === activeCustomThemeId);
@@ -131,10 +145,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }, [activeCustomThemeId, allThemes]);
 
     const setTheme = useCallback((newTheme: Theme) => {
+        if (!isThemeToggleEnabled(isMobilePlatform)) return;
         setThemeState(newTheme);
     }, []);
 
     const setActiveCustomTheme = useCallback((id: string | null) => {
+        if (isMobilePlatform) return;
         setActiveCustomThemeIdState(id);
         safeTrySet('active-custom-theme-id', id || '');
         if (!id) {

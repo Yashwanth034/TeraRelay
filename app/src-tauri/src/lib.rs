@@ -351,8 +351,84 @@ fn cmd_get_system_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
+#[cfg(target_os = "android")]
+struct AndroidFileLogState {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_FILE_LOG: std::sync::OnceLock<AndroidFileLogState> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+struct AndroidFileLogger;
+
+#[cfg(target_os = "android")]
+impl log::Log for AndroidFileLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let Some(state) = ANDROID_FILE_LOG.get() else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let line = format!(
+            "{now_ms} {} {}: {}\n",
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        if let Ok(mut file) = state.file.lock() {
+            use std::io::Write as _;
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[cfg(target_os = "android")]
+fn init_android_file_logger(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("terarelay.log");
+    let oversize = std::fs::metadata(&path)
+        .map(|m| m.len() > 512 * 1024)
+        .unwrap_or(false);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    if oversize {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    let Ok(file) = options.open(&path) else {
+        return;
+    };
+    let _ = ANDROID_FILE_LOG.set(AndroidFileLogState {
+        file: std::sync::Mutex::new(file),
+    });
+    if log::set_logger(&AndroidFileLogger).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+        log::info!("Android file logger initialized: {}", path.display());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(target_os = "android"))]
     env_logger::init();
 
     let stream_token = generate_stream_token();
@@ -404,6 +480,8 @@ pub fn run() {
             let _ = (window, event);
         })
         .setup(move |app| {
+            #[cfg(target_os = "android")]
+            init_android_file_logger(app.handle());
             #[cfg(desktop)]
             if let Err(error) = desktop_background::init(app) {
                 // App launcher reopens this instance; the in-app Quit button remains available.
@@ -415,29 +493,6 @@ pub fn run() {
                 // Only an explicit user launch should show/focus the window.
                 desktop_background::show_main_window(app.handle());
             }
-            #[cfg(target_os = "android")]
-            {
-                // Initialize ndk-context once from Tauri's real Activity/WebView JNI
-                // handles. Android file URI reads/writes use ContentResolver directly
-                // and do not depend on custom generated MainActivity methods.
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.with_webview(|webview| {
-                        webview.jni_handle().exec(|env, context, _webview| {
-                            match env.get_java_vm() {
-                                Ok(vm) => unsafe {
-                                    let _ = ndk_context::initialize_android_context(
-                                        vm.get_java_vm_pointer().cast(),
-                                        context.as_raw().cast(),
-                                    );
-                                    log::info!("JNI: initialized Android context.");
-                                },
-                                Err(e) => log::error!("JNI: failed to get JavaVM: {}", e),
-                            }
-                        });
-                    });
-                }
-            }
-
             app.manage(TelegramState {
                 client: Arc::new(Mutex::new(None)),
                 session: Arc::new(Mutex::new(None)),
@@ -452,12 +507,11 @@ pub fn run() {
             });
             app.manage(Arc::new(bandwidth::BandwidthManager::new(app.handle())));
             app.manage(tdlib_fast::TdlibFastState::default());
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            // The authenticated loopback stream server serves desktop playback
+            // and is also the Android external-player source. It never opens a
+            // LAN socket, so mobile playback starts without a full download.
             let stream_listener = server::bind_stream_listener(STREAM_PORT)?;
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let stream_port = stream_listener.local_addr()?.port();
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let stream_port = STREAM_PORT;
             app.manage(StreamConfig {
                 token: stream_token.clone(),
                 port: stream_port,
@@ -473,6 +527,9 @@ pub fn run() {
                 log::error!("Failed to get app data dir: {}", e);
                 e
             })?;
+            // Reap only upload-part directories whose owning TeraRelay process
+            // is gone. Live processes and unrecognized files are preserved.
+            tdlib_fast::cleanup_stale_upload_parts(&app_data_dir);
             let cache_root = app_data_dir.join("streaming");
             // Streaming HLS/source data is temporary by default. A prior
             // process has no active FFmpeg workers: clear its leftovers on
@@ -617,10 +674,33 @@ pub fn run() {
                 desktop_autostart::start_background_telegram_session(app.handle());
             }
 
+            // Remove only video-cache artifacts from a previous process. Active
+            // downloads keep their resume journals until they finish normally.
+            {
+                let cache_root = app
+                    .handle()
+                    .path()
+                    .app_data_dir()
+                    .map(|path| path.join("video-cache"))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("terarelay-video-cache"));
+                if let Err(error) = std::fs::create_dir_all(&cache_root) {
+                    log::warn!("Could not create TeraRelay video cache: {error}");
+                } else if let Err(error) =
+                    commands::video_cache::cleanup_previous_session_cache_artifacts(&cache_root)
+                {
+                    log::warn!("Could not clean previous video cache artifacts: {error}");
+                }
+                if let Err(error) =
+                    commands::video_cache::cleanup_app_storage_at_startup(&cache_root)
+                {
+                    log::warn!("Could not trim replay video cache: {error}");
+                }
+            }
+
             // Start Streaming Server on dedicated thread (Actix needs its own runtime).
-            // Desktop only: mobile platforms should not create a second Actix/Tokio
-            // runtime or expose desktop-only localhost streaming services.
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            // Android external players consume the authenticated loopback URL;
+            // iOS does not expose an external-player flow but may still use the
+            // same in-app stream source.
             {
                 let state = Arc::new(app.state::<TelegramState>().inner().clone());
                 let token_for_server = stream_token.clone();
@@ -628,6 +708,14 @@ pub fn run() {
                 let db_pool_for_server = db_pool.clone();
                 let transcode_for_server = transcode_arc.clone();
                 let remux_for_server = app.state::<fmp4_remux::Fmp4RemuxState>().inner().clone();
+                let video_cache_root_for_server = app
+                    .handle()
+                    .path()
+                    .app_data_dir()
+                    .map(|path| path.join("video-cache"))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("terarelay-video-cache"));
+                let cache_registry_for_server =
+                    Arc::new(server::logical_stream::StreamCacheRegistry::default());
                 std::thread::spawn(move || {
                     #[cfg(target_os = "windows")]
                     init_com_on_worker_thread();
@@ -640,6 +728,8 @@ pub fn run() {
                             db_pool_for_server,
                             transcode_for_server,
                             remux_for_server,
+                            video_cache_root_for_server,
+                            cache_registry_for_server,
                         )
                         .await
                         {
@@ -655,11 +745,6 @@ pub fn run() {
                     });
                 });
             }
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            {
-                log::info!("Streaming server disabled on mobile.");
-            }
-
             // Start API server if enabled in settings
             restart_api_server(app.handle());
 
@@ -737,7 +822,31 @@ pub fn run() {
             commands::cmd_secure_credential_status,
             commands::cmd_delete_saved_api_credentials,
             commands::cmd_get_files,
+            commands::cmd_get_files_page,
+            commands::cmd_get_cached_channel_file_counts,
+            commands::cmd_prefetch_channel_listings,
+            commands::cmd_get_media_metadata,
+            commands::cmd_get_channel_media_metadata,
+            commands::cmd_fetch_media_posters,
+            commands::cmd_search_tmdb_media,
+            commands::cmd_set_media_metadata,
+            commands::cmd_set_custom_poster,
+            commands::cmd_clear_media_metadata,
+            commands::cmd_get_media_artwork,
+            commands::cmd_get_channel_media_settings,
+            commands::cmd_update_channel_media_settings,
+            commands::cmd_poster_sync_status,
+            commands::cmd_poster_sync_configure,
+            commands::cmd_poster_sync_publish,
+            commands::cmd_poster_sync_bootstrap,
+            commands::cmd_set_channel_view_sort,
+            commands::cmd_poster_sync_disable,
+            commands::cmd_get_tmdb_key_status,
+            commands::cmd_set_tmdb_api_key,
+            commands::cmd_delete_tmdb_api_key,
             commands::cmd_drive_sync_metadata,
+            commands::cmd_drive_sync_shared_channel_registry,
+            commands::cmd_discover_shared_channels_from_storage,
             commands::cmd_drive_get_snapshot,
             commands::cmd_drive_get_channel_file_paths,
             commands::cmd_drive_delete_empty_channel_folder_tree,
@@ -874,10 +983,18 @@ pub fn run() {
             commands::cmd_android_can_install_packages,
             commands::cmd_android_open_install_permission,
             commands::cmd_android_install_update,
+            #[cfg(target_os = "android")]
+            commands::android_video_player::cmd_android_video_cache_path,
+            #[cfg(target_os = "android")]
+            commands::android_video_player::cmd_prepare_android_video_cache,
+            #[cfg(target_os = "android")]
+            commands::android_video_player::cmd_cleanup_android_video_cache,
             commands::cmd_upload_from_url,
             cmd_open_file_externally,
             upload_service::cmd_start_foreground_service,
             upload_service::cmd_stop_foreground_service,
+            upload_service::cmd_set_upload_foreground,
+            upload_service::cmd_set_download_foreground,
             commands::cmd_connect,
             commands::cmd_saved_telegram_session_exists,
             commands::cmd_restore_saved_telegram_session,
@@ -898,6 +1015,7 @@ pub fn run() {
             commands::cmd_logout,
             commands::cmd_scan_folders,
             commands::cmd_search_global,
+            commands::cmd_search_universal,
             commands::cmd_check_connection,
             commands::cmd_telegram_account_tier,
             commands::cmd_is_network_available,
@@ -906,9 +1024,13 @@ pub fn run() {
             commands::cmd_clean_cache,
             commands::cmd_get_thumbnail,
             commands::cmd_get_stream_info,
+            commands::cmd_cleanup_app_storage,
             commands::external_video_players::cmd_list_external_video_players,
+            commands::external_video_players::cmd_list_open_with_video_apps,
             commands::external_video_players::cmd_open_video_in_external_player,
+            commands::external_video_players::cmd_open_video_with_app,
             commands::cmd_cancel_transfer,
+            commands::cmd_cleanup_transfer_partials,
             commands::cmd_get_api_settings,
             commands::cmd_update_api_settings,
             commands::cmd_regenerate_api_key,
@@ -940,6 +1062,7 @@ pub fn run() {
             commands::cmd_get_video_metadata,
             commands::cmd_get_rich_media_metadata,
             commands::cmd_probe_media_tracks,
+            commands::cmd_probe_media_audio_header,
             commands::cmd_prepare_subtitle_track,
             commands::cmd_get_video_metadata_batch,
             transcode::cmd_get_transcode_capabilities,

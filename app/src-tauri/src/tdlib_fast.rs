@@ -1706,40 +1706,163 @@ pub async fn tdlib_account_capability(state: &TdlibFastState) -> Option<(i64, bo
     .flatten()
 }
 
+const TDLIB_UPLOAD_PARTS_DIR: &str = "tdlib-upload-parts";
+
+pub struct SplitUploadPartGuard {
+    path: PathBuf,
+}
+
+impl SplitUploadPartGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SplitUploadPartGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not remove temporary TDLib upload part: {error}");
+            }
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn upload_part_number(value: &str) -> Option<u32> {
+    if !(3..=10).contains(&value.len())
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 3 && value.starts_with('0'))
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn is_staged_upload_part_name(name: &str) -> bool {
+    let Some((base, suffix)) = name.rsplit_once(".tgdpart") else {
+        return false;
+    };
+    let Some((index, total)) = suffix.split_once('-') else {
+        return false;
+    };
+    let (Some(index), Some(total)) = (upload_part_number(index), upload_part_number(total)) else {
+        return false;
+    };
+    !base.is_empty() && index > 0 && total > 0 && index <= total
+}
+
+fn cleanup_stale_upload_parts_in(
+    root: &Path,
+    current_pid: u32,
+    processes: &sysinfo::System,
+) -> usize {
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        _ => return 0,
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((pid_text, nonce_text)) = name.split_once('-') else {
+            continue;
+        };
+        let (Ok(owner_pid), Ok(_nonce)) = (pid_text.parse::<u32>(), nonce_text.parse::<u64>())
+        else {
+            continue;
+        };
+        if owner_pid == current_pid
+            || processes
+                .process(sysinfo::Pid::from_u32(owner_pid))
+                .is_some()
+        {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let Ok(children) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut safe = true;
+        let mut file_count = 0;
+        for child in children {
+            let Ok(child) = child else {
+                safe = false;
+                break;
+            };
+            match std::fs::symlink_metadata(child.path()) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                _ => {
+                    safe = false;
+                    break;
+                }
+            }
+            let Some(file_name) = child.file_name().to_str().map(str::to_owned) else {
+                safe = false;
+                break;
+            };
+            if !is_staged_upload_part_name(&file_name) {
+                safe = false;
+                break;
+            }
+            file_count += 1;
+            if file_count > 1 {
+                safe = false;
+                break;
+            }
+        }
+        if safe && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn cleanup_stale_upload_parts(app_data_dir: &Path) {
+    let root = app_data_dir.join(TDLIB_UPLOAD_PARTS_DIR);
+    let processes = sysinfo::System::new_all();
+    let removed = cleanup_stale_upload_parts_in(&root, std::process::id(), &processes);
+    if removed > 0 {
+        log::info!(
+            "Removed {removed} abandoned TDLib upload staging directories from previous processes"
+        );
+    }
+}
+
 pub async fn create_split_temp(
     app: &tauri::AppHandle,
     source_path: &str,
     offset: u64,
     len: u64,
     file_name: &str,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(SplitUploadPartGuard, String), String> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let app_data = app_data_dir(app)?;
-    let temp_root = app_data.join("tdlib-upload-parts");
+    let temp_root = app_data.join(TDLIB_UPLOAD_PARTS_DIR);
     secure_dir(&temp_root)?;
 
     let unique_dir = temp_root.join(format!("{}-{}", std::process::id(), rand::random::<u64>()));
     secure_dir(&unique_dir)?;
-    // An I/O failure must not retain a partial multi-gigabyte staging file.
-    struct FailedSplitCleanup {
-        directory: PathBuf,
-        keep: bool,
-    }
-    impl Drop for FailedSplitCleanup {
-        fn drop(&mut self) {
-            if !self.keep {
-                let _ = std::fs::remove_dir_all(&self.directory);
-            }
-        }
-    }
-    let mut cleanup = FailedSplitCleanup {
-        directory: unique_dir.clone(),
-        keep: false,
-    };
+    // The guard owns this directory immediately, including while the file is
+    // being prepared. Cancellation, errors and unwinding all reclaim the part.
     // Keep the exact logical Telegram document name as the basename. TDLib uses
     // the local basename as the uploaded document filename.
     let destination = unique_dir.join(file_name);
+    let cleanup = SplitUploadPartGuard {
+        path: destination.clone(),
+    };
 
     let mut source = tokio::fs::File::open(source_path)
         .await
@@ -1801,13 +1924,80 @@ pub async fn create_split_temp(
         copied as f64 / split_started.elapsed().as_secs_f64().max(0.001) / (1024.0 * 1024.0)
     );
 
-    cleanup.keep = true;
-    Ok((destination, format!("{:x}", hasher.finalize())))
+    Ok((cleanup, format!("{:x}", hasher.finalize())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_upload_guard_removes_staged_file_and_empty_directory() {
+        let root = crate::test_temp_dir().join(format!(
+            "terarelay-split-upload-guard-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let directory = root.join("123-456");
+        std::fs::create_dir_all(&directory).unwrap();
+        let part = directory.join("movie.mkv.tgdpart001-002");
+        std::fs::write(&part, b"staged upload part").unwrap();
+
+        drop(SplitUploadPartGuard { path: part.clone() });
+
+        assert!(!part.exists());
+        assert!(!directory.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn startup_reaper_removes_only_dead_process_upload_parts() {
+        let system = sysinfo::System::new_all();
+        let stale_pid = (1_000_000_000u32..=u32::MAX)
+            .find(|pid| system.process(sysinfo::Pid::from_u32(*pid)).is_none())
+            .unwrap();
+        let root = crate::test_temp_dir().join(format!(
+            "terarelay-split-upload-reaper-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stale = root.join(format!("{stale_pid}-123"));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("movie.mkv.tgdpart001-002"), b"orphan").unwrap();
+
+        let live = root.join(format!("{}-456", std::process::id()));
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(live.join("movie.mkv.tgdpart001-002"), b"live").unwrap();
+
+        let unknown = root.join(format!("{stale_pid}-789"));
+        std::fs::create_dir(&unknown).unwrap();
+        std::fs::write(unknown.join("keep.txt"), b"unknown content").unwrap();
+
+        let malformed = root.join("not-a-process-owner");
+        std::fs::create_dir(&malformed).unwrap();
+        std::fs::write(malformed.join("movie.mkv.tgdpart001-002"), b"unknown owner").unwrap();
+
+        assert_eq!(
+            cleanup_stale_upload_parts_in(&root, std::process::id(), &system),
+            1
+        );
+        assert!(!stale.exists());
+        assert!(live.join("movie.mkv.tgdpart001-002").exists());
+        assert!(unknown.join("keep.txt").exists());
+        assert!(malformed.join("movie.mkv.tgdpart001-002").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staged_upload_part_names_are_strictly_validated() {
+        assert!(is_staged_upload_part_name("movie.mkv.tgdpart001-002"));
+        assert!(!is_staged_upload_part_name(".tgdpart001-002"));
+        assert!(!is_staged_upload_part_name("movie.mkv.tgdpart002-001"));
+        assert!(!is_staged_upload_part_name("movie.mkv.tgdpart001-x"));
+        assert!(!is_staged_upload_part_name("movie.mkv.tgdpart001-002#hash"));
+    }
 
     #[test]
     fn transfer_sideband_notices_do_not_change_result_or_byte_counters() {

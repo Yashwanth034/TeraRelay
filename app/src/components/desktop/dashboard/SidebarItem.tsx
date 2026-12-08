@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { MoreVertical, Globe, Pencil, Trash2, EyeOff, Eye } from 'lucide-react';
+import { MoreVertical, Globe, Pencil, Trash2, EyeOff, Eye, Link2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -17,6 +17,7 @@ interface SidebarItemProps {
     isPublic?: boolean;
     onRename?: () => void;
     onToggleVisibility?: () => void;
+    onCopyInvite?: () => void;
     collapsed?: boolean;
     groups?: FolderGroup[];
     onAssignFolderToGroup?: (folderId: number, groupId: number | null) => void;
@@ -31,7 +32,7 @@ interface SidebarItemProps {
  * Right-click shows a context menu for folder management.
  */
 export function SidebarItem({
-    icon: Icon, label, active = false, onClick, onDrop, onDelete, folderId, isPublic, onRename, onToggleVisibility, collapsed = false,
+    icon: Icon, label, active = false, onClick, onDrop, onDelete, folderId, isPublic, onRename, onToggleVisibility, onCopyInvite, collapsed = false,
     groups = [], onAssignFolderToGroup, role
 }: SidebarItemProps) {
     const [isOver, setIsOver] = useState(false);
@@ -193,6 +194,16 @@ export function SidebarItem({
                     <div className="px-2 py-1.5 text-xs text-telegram-subtext font-medium truncate max-w-[180px] border-b border-telegram-border mb-1">
                         {label}
                     </div>
+
+                    {!isMember && folderId !== null && folderId >= 0 && onCopyInvite && (
+                        <button
+                            onClick={() => { setContextMenu(null); onCopyInvite(); }}
+                            className="flex items-center gap-2 px-2 py-1.5 text-sm text-telegram-text hover:bg-telegram-hover rounded transition-colors text-left w-full"
+                        >
+                            <Link2 className="w-4 h-4 text-telegram-primary" />
+                            Copy invite link
+                        </button>
+                    )}
 
                     {!isMember && onRename && (
                         <button

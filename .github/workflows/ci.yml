@@ -68,6 +68,9 @@ jobs:
           node scripts/test-rar-preview-failclosed.cjs
           node scripts/test-app-updater.cjs
 
+      - name: Frontend unit tests
+        run: npm test
+
       - name: Frontend build
         run: npm run build
 

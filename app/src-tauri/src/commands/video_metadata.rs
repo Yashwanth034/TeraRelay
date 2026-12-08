@@ -635,6 +635,428 @@ fn parse_mp4_metadata(buffer: &[u8]) -> Result<ParsedMetadata, String> {
     })
 }
 
+/// Result of reading only container headers from a Telegram file. It never
+/// downloads media payload bytes, so a channel can be audited without copying
+/// entire movies to the device.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MediaHeaderAudioProbe {
+    pub message_id: i32,
+    pub container: String,
+    pub has_audio: bool,
+    pub audio_track_count: usize,
+    /// Codec identifiers found in the small header window, e.g. `A_EAC3`.
+    pub audio_codecs: Vec<String>,
+    /// Whether Android WebView can decode every detected audio codec.
+    pub audio_playable_in_webview: bool,
+    pub video_track_count: usize,
+    pub subtitle_track_count: usize,
+    pub bytes_read: usize,
+    /// True when the track list was found in the inspected header bytes.
+    /// False means the container was recognized but its track list lives
+    /// outside the small prefix/tail window, not that the file has no audio.
+    pub complete: bool,
+}
+
+/// Inspect a remote file's header for audio without downloading the movie.
+#[tauri::command]
+pub async fn cmd_probe_media_audio_header(
+    message_id: i32,
+    folder_id: Option<i64>,
+    state: State<'_, TelegramState>,
+) -> Result<MediaHeaderAudioProbe, String> {
+    const HEADER_WINDOW: usize = 2 * 1024 * 1024;
+    const CHUNK_SIZE: i32 = 64 * 1024;
+
+    let client = { state.client.lock().await.clone() };
+    let client = client.ok_or_else(|| "Not connected to Telegram".to_string())?;
+    let peer = resolve_peer(&client, folder_id, &state.peer_cache).await?;
+    let messages = client
+        .get_messages_by_id(&peer, &[message_id])
+        .await
+        .map_err(|e| e.to_string())?;
+    let message = messages
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| format!("Message {message_id} not found"))?;
+    let media = message.media().ok_or_else(|| "No media".to_string())?;
+    let size = match &media {
+        Media::Document(document) => document.size() as u64,
+        _ => return Err("Not a document".to_string()),
+    };
+
+    let head_len = HEADER_WINDOW.min(size as usize);
+    let head = download_media_range(&client, &media, size, 0, head_len, CHUNK_SIZE).await?;
+    let mut probe = probe_media_audio_bytes(&head);
+    probe.message_id = message_id;
+    probe.bytes_read = head.len();
+
+    // MP4 molecular containers can place `moov` at the end. One more small
+    // tail read completes the track list without fetching the media payload.
+    if !probe.complete && probe.container == "mp4" && (size as usize) > head.len() {
+        let tail_start = size.saturating_sub(HEADER_WINDOW as u64);
+        let tail_len = (size - tail_start) as usize;
+        let tail =
+            download_media_range(&client, &media, size, tail_start, tail_len, CHUNK_SIZE).await?;
+        let tail_probe = probe_media_audio_bytes(&tail);
+        if tail_probe.complete {
+            probe.container = tail_probe.container;
+            probe.has_audio = tail_probe.has_audio;
+            probe.audio_track_count = tail_probe.audio_track_count;
+            probe.audio_codecs = tail_probe.audio_codecs;
+            probe.audio_playable_in_webview = tail_probe.audio_playable_in_webview;
+            probe.video_track_count = tail_probe.video_track_count;
+            probe.subtitle_track_count = tail_probe.subtitle_track_count;
+            probe.complete = true;
+        }
+        probe.bytes_read = probe.bytes_read.saturating_add(tail.len());
+    }
+
+    Ok(probe)
+}
+
+async fn download_media_range(
+    client: &grammers_client::Client,
+    media: &Media,
+    file_size: u64,
+    start: u64,
+    length: usize,
+    chunk_size: i32,
+) -> Result<Vec<u8>, String> {
+    if length == 0 || start >= file_size {
+        return Ok(Vec::new());
+    }
+    let wanted = length.min((file_size - start) as usize);
+    let skip_chunks = i32::try_from(start / chunk_size as u64)
+        .map_err(|_| "Header probe range is too large".to_string())?;
+    let mut skip_bytes = (start % chunk_size as u64) as usize;
+    let mut download = client.iter_download(media).chunk_size(chunk_size);
+    download = download.skip_chunks(skip_chunks);
+    let mut bytes = Vec::with_capacity(wanted);
+    while bytes.len() < wanted {
+        match download.next().await {
+            Ok(Some(chunk)) => {
+                if skip_bytes > 0 {
+                    let skipped = skip_bytes.min(chunk.len());
+                    skip_bytes -= skipped;
+                    if skipped >= chunk.len() {
+                        continue;
+                    }
+                    let remaining = &chunk[skipped..];
+                    let take = remaining.len().min(wanted - bytes.len());
+                    bytes.extend_from_slice(&remaining[..take]);
+                } else {
+                    let take = chunk.len().min(wanted - bytes.len());
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(format!("Header probe download failed: {error}")),
+        }
+    }
+    if bytes.is_empty() {
+        return Err("Header probe downloaded zero bytes".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Parse the small header prefix/tail produced by `cmd_probe_media_audio_header`.
+/// This is deliberately dependency-free so it works inside Android WebView
+/// builds where the `ffprobe` executable is unavailable.
+fn probe_media_audio_bytes(bytes: &[u8]) -> MediaHeaderAudioProbe {
+    let container = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "matroska"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+        || bytes.len() >= 12 && &bytes[4..8] == b"moov"
+        || bytes.starts_with(b"moov")
+    {
+        "mp4"
+    } else if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"AVI " {
+        "avi"
+    } else {
+        "unknown"
+    };
+
+    let (audio_track_count, video_track_count, subtitle_track_count, complete, audio_codecs) =
+        match container {
+            "matroska" => probe_matroska_tracks(bytes),
+            "mp4" => {
+                let (audio, video, subtitle, complete) = probe_mp4_tracks(bytes);
+                (
+                    audio,
+                    video,
+                    subtitle,
+                    complete,
+                    probe_mp4_audio_codecs(bytes),
+                )
+            }
+            _ => (0, 0, 0, false, Vec::new()),
+        };
+    let has_audio = audio_track_count > 0;
+    // Android WebView picks a decodable track when one exists. Only block files
+    // whose entire audio track list is undecodable; a mixed EAC3 + AAC movie
+    // must not show a false unsupported-audio error.
+    let audio_playable_in_webview = !has_audio
+        || audio_codecs
+            .iter()
+            .any(|codec| webview_can_decode_audio(codec));
+
+    MediaHeaderAudioProbe {
+        message_id: -1,
+        container: container.to_string(),
+        has_audio,
+        audio_track_count,
+        audio_codecs,
+        audio_playable_in_webview,
+        video_track_count,
+        subtitle_track_count,
+        bytes_read: bytes.len(),
+        complete,
+    }
+}
+
+/// Codec names Chromium's Android WebView can decode from an MKV/MP4 source.
+/// Codecs absent from Android's MediaCodec list (AC-3, E-AC-3, DTS, TrueHD)
+/// are decoded by desktop players but leave the WebView video silent.
+fn webview_can_decode_audio(codec: &str) -> bool {
+    matches!(
+        codec,
+        "A_AAC"
+            | "A_AAC/MPEG2/LC"
+            | "A_AAC/MPEG2/LC/SBR"
+            | "A_AAC/MPEG4/LC"
+            | "A_AAC/MPEG4/LC/SBR"
+            | "A_MP3"
+            | "A_FLAC"
+            | "A_OPUS"
+            | "A_VORBIS"
+            | "A_PCM/INT/LIT"
+            | "A_PCM/INT/BIG"
+            | "A_PCM/FLOAT/IEEE"
+            | "mp4a"
+            | "mp3 "
+            | "fLaC"
+            | "Opus"
+            | "opus"
+            | "alac"
+    )
+}
+
+fn probe_mp4_audio_codecs(bytes: &[u8]) -> Vec<String> {
+    const SIGNATURES: &[&[u8; 4]] = &[
+        b"mp4a", b"mp3 ", b"fLaC", b"Opus", b"opus", b"alac", b"ac-3", b"ec-3", b"dtsc", b"dtse",
+        b"dtsh", b"dtsl",
+    ];
+    let mut found = Vec::new();
+    for signature in SIGNATURES {
+        if bytes.windows(4).any(|window| window == *signature) {
+            found.push(String::from_utf8_lossy(*signature).into_owned());
+        }
+    }
+    found
+}
+
+fn read_ebml_id(bytes: &[u8], position: usize) -> Option<(u32, usize)> {
+    let first = *bytes.get(position)?;
+    let length = 1 + first.leading_zeros() as usize;
+    if length == 0 || length > 4 || position + length > bytes.len() {
+        return None;
+    }
+    let mut value = 0_u32;
+    for byte in &bytes[position..position + length] {
+        value = (value << 8) | u32::from(*byte);
+    }
+    Some((value, position + length))
+}
+
+fn read_ebml_size(bytes: &[u8], position: usize) -> Option<(usize, usize)> {
+    let first = *bytes.get(position)?;
+    let length = 1 + first.leading_zeros() as usize;
+    if length == 0 || length > 8 || position + length > bytes.len() {
+        return None;
+    }
+    // An eight-byte EBML size has no value bits in its leading byte; shifting
+    // a u8 by 8 would overflow. MKV muxers commonly use this width for tracks.
+    let mask = if length == 8 { 0 } else { 0xFF_u8 >> length };
+    let mut value = u64::from(first & mask);
+    let mut all_data_bits_set = (first & mask) == mask;
+    for byte in &bytes[position + 1..position + length] {
+        value = (value << 8) | u64::from(*byte);
+        all_data_bits_set &= *byte == 0xFF;
+    }
+    let next = position + length;
+    let size = if all_data_bits_set {
+        bytes.len().saturating_sub(next)
+    } else {
+        usize::try_from(value)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len().saturating_sub(next))
+    };
+    Some((size, next))
+}
+
+fn probe_matroska_tracks(bytes: &[u8]) -> (usize, usize, usize, bool, Vec<String>) {
+    const TRACK_ENTRY: u32 = 0xAE;
+    const TRACK_TYPE: u32 = 0x83;
+    const CODEC_ID: u32 = 0x86;
+    const SUBTITLE_TRACK: u8 = 17;
+    let mut position = 0;
+    while position + 4 <= bytes.len() {
+        if bytes[position..position + 4] != [0x16, 0x54, 0xAE, 0x6B] {
+            position += 1;
+            continue;
+        }
+        let Some((size, body_start)) = read_ebml_size(bytes, position + 4) else {
+            position += 1;
+            continue;
+        };
+        let body_end = body_start.saturating_add(size).min(bytes.len());
+        let mut cursor = body_start;
+        let mut audio = 0;
+        let mut video = 0;
+        let mut subtitle = 0;
+        let mut codecs = Vec::new();
+        let mut found_entry = false;
+        while cursor < body_end {
+            let Some((id, after_id)) = read_ebml_id(bytes, cursor) else {
+                break;
+            };
+            let Some((child_size, child_start)) = read_ebml_size(bytes, after_id) else {
+                break;
+            };
+            let child_end = child_start.saturating_add(child_size).min(body_end);
+            if id == TRACK_ENTRY {
+                found_entry = true;
+                let mut nested = child_start;
+                let mut track_type = None;
+                while nested < child_end {
+                    let Some((nested_id, nested_after_id)) = read_ebml_id(bytes, nested) else {
+                        break;
+                    };
+                    let Some((nested_size, nested_start)) = read_ebml_size(bytes, nested_after_id)
+                    else {
+                        break;
+                    };
+                    let nested_end = nested_start.saturating_add(nested_size).min(child_end);
+                    if nested_id == TRACK_TYPE && nested_start < nested_end {
+                        let kind = bytes[nested_start];
+                        track_type = Some(kind);
+                        match kind {
+                            1 => video += 1,
+                            2 => audio += 1,
+                            SUBTITLE_TRACK => subtitle += 1,
+                            _ => {}
+                        }
+                    } else if nested_id == CODEC_ID
+                        && track_type == Some(2)
+                        && nested_start < nested_end
+                        && nested_end - nested_start <= 128
+                    {
+                        let name = String::from_utf8_lossy(&bytes[nested_start..nested_end])
+                            .trim_end_matches('\0')
+                            .to_string();
+                        if !name.is_empty() {
+                            codecs.push(name);
+                        }
+                    }
+                    nested = if nested_end > nested {
+                        nested_end
+                    } else {
+                        nested_after_id
+                    };
+                }
+            }
+            cursor = if child_end > cursor {
+                child_end
+            } else {
+                after_id
+            };
+        }
+        if found_entry {
+            return (audio, video, subtitle, true, codecs);
+        }
+        position += 1;
+    }
+    (0, 0, 0, false, Vec::new())
+}
+
+fn probe_mp4_tracks(bytes: &[u8]) -> (usize, usize, usize, bool) {
+    let top_level = mp4_header_boxes(bytes, 0, bytes.len());
+    let Some(moov) = top_level.iter().find(|box_info| &box_info.kind == b"moov") else {
+        return (0, 0, 0, false);
+    };
+    let moov_end = moov.start.saturating_add(moov.size).min(bytes.len());
+    let moov_children = mp4_header_boxes(bytes, moov.start + moov.header, moov_end);
+    let mut audio = 0;
+    let mut video = 0;
+    let mut subtitle = 0;
+    let mut found_trak = false;
+    for trak in moov_children.iter().filter(|info| &info.kind == b"trak") {
+        found_trak = true;
+        let trak_end = trak.start.saturating_add(trak.size).min(moov_end);
+        let trak_children = mp4_header_boxes(bytes, trak.start + trak.header, trak_end);
+        for mdia in trak_children.iter().filter(|info| &info.kind == b"mdia") {
+            let mdia_end = mdia.start.saturating_add(mdia.size).min(trak_end);
+            let mdia_children = mp4_header_boxes(bytes, mdia.start + mdia.header, mdia_end);
+            for hdlr in mdia_children.iter().filter(|info| &info.kind == b"hdlr") {
+                let body = hdlr.start + hdlr.header;
+                if body + 12 <= bytes.len() {
+                    match &bytes[body + 8..body + 12] {
+                        b"soun" => audio += 1,
+                        b"vide" => video += 1,
+                        b"subp" | b"text" => subtitle += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (audio, video, subtitle, found_trak)
+}
+
+struct HeaderMp4Box {
+    kind: [u8; 4],
+    start: usize,
+    header: usize,
+    size: usize,
+}
+
+fn mp4_header_boxes(bytes: &[u8], start: usize, end: usize) -> Vec<HeaderMp4Box> {
+    let mut boxes = Vec::new();
+    let mut cursor = start;
+    while cursor + 8 <= end {
+        let size32 = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let mut kind = [0_u8; 4];
+        kind.copy_from_slice(&bytes[cursor + 4..cursor + 8]);
+        let mut header = 8;
+        let size = if size32 == 1 {
+            if cursor + 16 > end {
+                break;
+            }
+            header = 16;
+            usize::try_from(u64::from_be_bytes(
+                bytes[cursor + 8..cursor + 16].try_into().unwrap(),
+            ))
+            .unwrap_or(usize::MAX)
+        } else if size32 == 0 {
+            end.saturating_sub(cursor)
+        } else {
+            size32
+        };
+        if size < header || cursor.saturating_add(size) > end {
+            break;
+        }
+        boxes.push(HeaderMp4Box {
+            kind,
+            start: cursor,
+            header,
+            size,
+        });
+        cursor += size;
+    }
+    boxes
+}
+
 #[cfg(test)]
 mod track_probe_tests {
     use super::*;
@@ -729,5 +1151,195 @@ mod track_probe_tests {
             qa_rich_media_metadata("Interstellar.2160p.HDR.mkv").duration_secs,
             Some(10_140.0)
         );
+    }
+
+    fn ebml_element(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if body.len() < 127 {
+            out.push(0x80 | body.len() as u8);
+        } else if body.len() < 16_383 {
+            out.push(0x40 | ((body.len() >> 8) as u8));
+            out.push(body.len() as u8);
+        } else {
+            panic!("fixture is too large for the test encoder");
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn mkv_header_with_tracks(track_types: &[u8]) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = track_types
+            .iter()
+            .map(|kind| ebml_element(&[0xAE], &ebml_element(&[0x83], &[*kind])))
+            .collect();
+        let tracks_body = entries.concat();
+        let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+        let header = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        let mut segment = vec![0x18, 0x53, 0x80, 0x67];
+        segment.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        segment.extend_from_slice(&tracks);
+        [header, segment].concat()
+    }
+
+    fn mkv_header_with_audio_codecs(codec_ids: &[&[u8]]) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = codec_ids
+            .iter()
+            .map(|codec_id| {
+                ebml_element(
+                    &[0xAE],
+                    &[ebml_element(&[0x83], &[2]), ebml_element(&[0x86], codec_id)].concat(),
+                )
+            })
+            .collect();
+        let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &entries.concat());
+        let header = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        let mut segment = vec![0x18, 0x53, 0x80, 0x67];
+        segment.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        segment.extend_from_slice(&tracks);
+        [header, segment].concat()
+    }
+
+    fn mkv_header_with_audio_codec(codec_id: &[u8]) -> Vec<u8> {
+        mkv_header_with_audio_codecs(&[codec_id])
+    }
+
+    #[test]
+    fn mkv_header_probe_detects_audio_without_downloading_the_movie() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_tracks(&[1, 2]));
+        assert_eq!(probe.container, "matroska");
+        assert_eq!(probe.audio_track_count, 1);
+        assert!(probe.has_audio);
+    }
+
+    #[test]
+    fn mkv_header_probe_flags_eac3_audio_as_unplayable_in_webview() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_audio_codec(b"A_EAC3"));
+        assert_eq!(probe.audio_track_count, 1);
+        assert_eq!(probe.audio_codecs, vec!["A_EAC3"]);
+        assert!(!probe.audio_playable_in_webview);
+    }
+
+    #[test]
+    fn mkv_header_probe_allows_aac_audio_in_webview() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_audio_codec(b"A_AAC"));
+        assert_eq!(probe.audio_codecs, vec!["A_AAC"]);
+        assert!(probe.audio_playable_in_webview);
+    }
+
+    #[test]
+    fn mkv_header_probe_allows_a_file_with_one_decodable_audio_track() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_audio_codecs(&[b"A_EAC3", b"A_AAC"]));
+        assert_eq!(probe.audio_track_count, 2);
+        assert_eq!(probe.audio_codecs, vec!["A_EAC3", "A_AAC"]);
+        assert!(probe.audio_playable_in_webview);
+    }
+
+    #[test]
+    fn mkv_header_probe_reports_a_video_only_source() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_tracks(&[1]));
+        assert_eq!(probe.audio_track_count, 0);
+        assert!(!probe.has_audio);
+    }
+
+    #[test]
+    fn mkv_header_probe_counts_subtitle_tracks_without_treating_them_as_audio() {
+        let probe = probe_media_audio_bytes(&mkv_header_with_tracks(&[1, 2, 17]));
+        assert_eq!(probe.audio_track_count, 1);
+        assert_eq!(probe.video_track_count, 1);
+        assert_eq!(probe.subtitle_track_count, 1);
+        assert!(probe.has_audio);
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: Vec<u8>) -> Vec<u8> {
+        let size = (body.len() + 8) as u32;
+        let mut out = size.to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn mp4_trak(handler: &[u8; 4]) -> Vec<u8> {
+        let mut hdlr = vec![0_u8; 8];
+        hdlr.extend_from_slice(handler);
+        hdlr.extend_from_slice(&[0_u8; 12]);
+        mp4_box(b"trak", mp4_box(b"mdia", mp4_box(b"hdlr", hdlr)))
+    }
+
+    #[test]
+    fn mp4_header_probe_counts_audio_and_video_tracks() {
+        let mut moov_body = Vec::new();
+        moov_body.extend(mp4_trak(b"vide"));
+        moov_body.extend(mp4_trak(b"soun"));
+        let mut bytes = mp4_box(b"ftyp", b"isom".to_vec());
+        bytes.extend(mp4_box(b"moov", moov_body));
+        let probe = probe_media_audio_bytes(&bytes);
+        assert_eq!(probe.container, "mp4");
+        assert_eq!(probe.audio_track_count, 1);
+        assert_eq!(probe.video_track_count, 1);
+        assert!(probe.has_audio);
+        assert!(probe.complete);
+    }
+
+    #[test]
+    fn mp4_header_probe_without_moov_is_incomplete_not_audio_free() {
+        let bytes = mp4_box(b"ftyp", b"isom".to_vec());
+        let probe = probe_media_audio_bytes(&bytes);
+        assert_eq!(probe.container, "mp4");
+        assert!(!probe.has_audio);
+        assert!(!probe.complete);
+    }
+
+    #[test]
+    fn mp4_header_probe_flags_eac3_audio_as_unplayable_in_webview() {
+        let mut moov_body = Vec::new();
+        moov_body.extend(mp4_trak(b"vide"));
+        moov_body.extend(mp4_trak(b"soun"));
+        moov_body.extend_from_slice(b"ec-3");
+        let mut bytes = mp4_box(b"ftyp", b"isom".to_vec());
+        bytes.extend(mp4_box(b"moov", moov_body));
+        let probe = probe_media_audio_bytes(&bytes);
+        assert!(probe.has_audio);
+        assert!(probe.audio_codecs.iter().any(|codec| codec == "ec-3"));
+        assert!(!probe.audio_playable_in_webview);
+    }
+
+    #[test]
+    fn mp4_header_probe_counts_subtitle_tracks_without_treating_them_as_audio() {
+        let mut moov_body = Vec::new();
+        moov_body.extend(mp4_trak(b"vide"));
+        moov_body.extend(mp4_trak(b"soun"));
+        moov_body.extend(mp4_trak(b"subp"));
+        let mut bytes = mp4_box(b"ftyp", b"isom".to_vec());
+        bytes.extend(mp4_box(b"moov", moov_body));
+        let probe = probe_media_audio_bytes(&bytes);
+        assert_eq!(probe.audio_track_count, 1);
+        assert_eq!(probe.video_track_count, 1);
+        assert_eq!(probe.subtitle_track_count, 1);
+    }
+
+    fn ebml_element_eight_byte_size(id: &[u8], body: &[u8]) -> Vec<u8> {
+        assert!(body.len() < (1_usize << 49));
+        let width = (body.len() as u64).to_be_bytes();
+        let mut out = id.to_vec();
+        out.push(0x01);
+        out.extend_from_slice(&width[1..]);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn mkv_header_probe_counts_tracks_with_eight_byte_ebml_sizes() {
+        let video = ebml_element_eight_byte_size(&[0xAE], &ebml_element(&[0x83], &[1]));
+        let audio = ebml_element_eight_byte_size(&[0xAE], &ebml_element(&[0x83], &[2]));
+        let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &[video, audio].concat());
+        let header = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        let mut segment = vec![0x18, 0x53, 0x80, 0x67];
+        segment.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        segment.extend_from_slice(&tracks);
+        let probe = probe_media_audio_bytes(&[header, segment].concat());
+        assert_eq!(probe.audio_track_count, 1);
+        assert_eq!(probe.video_track_count, 1);
+        assert!(probe.has_audio);
+        assert!(probe.complete);
     }
 }

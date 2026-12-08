@@ -289,14 +289,6 @@ export function useFileOperations(
         }
     }, [activeFolderId, queueBulkDownload]);
 
-    const handleGlobalSearch = useCallback(async (query: string) => {
-        try {
-            return await invoke<TelegramFile[]>('cmd_search_global', { query });
-        } catch {
-            return [];
-        }
-    }, []);
-
     return {
         handleDelete,
         handleDeleteFolder,
@@ -304,6 +296,5 @@ export function useFileOperations(
         handleBulkDownload,
         handleBulkMove,
         handleDownloadFolder,
-        handleGlobalSearch,
     };
 }

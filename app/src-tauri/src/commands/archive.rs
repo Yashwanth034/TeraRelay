@@ -371,11 +371,7 @@ async fn extract_sevenz_entry(
     let extraction_result: Result<ExtractedFile, String> = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&path)
             .map_err(|e| format!("Failed to open temp 7z file: {}", e))?;
-        let len = file
-            .metadata()
-            .map_err(|e| format!("Failed to read 7z file metadata: {}", e))?
-            .len();
-        let mut reader = sevenz_rust2::SevenZReader::new(file, len, [].as_slice().into())
+        let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
             .map_err(|e| format!("Failed to create 7z reader: {}", e))?;
 
         let mut found: Option<(String, u64, Vec<u8>)> = None;
@@ -389,13 +385,13 @@ async fn extract_sevenz_entry(
                     return Ok(true); // continue
                 }
                 if entry.is_directory {
-                    return Err(sevenz_rust2::Error::other(
-                        "Cannot extract a directory entry",
+                    return Err(sevenz_rust2::Error::Other(
+                        "Cannot extract a directory entry".into(),
                     ));
                 }
                 let safe_name = sanitise_entry_name(entry.name(), entry_index);
                 let buf = read_bounded_archive_entry(entry_reader, entry.size)
-                    .map_err(sevenz_rust2::Error::other)?;
+                    .map_err(|error| sevenz_rust2::Error::Other(error.into()))?;
                 found = Some((safe_name, entry.size, buf));
                 Ok(false) // stop iteration
             })

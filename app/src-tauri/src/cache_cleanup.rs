@@ -1,8 +1,9 @@
 //! Cache policy: never treat login state or pending transfers as disposable.
 use std::path::Path;
 
-// Keep two full encrypted 16 MiB windows, including their framing overhead.
-pub(crate) const DRIVE_CACHE_BYTES: u64 = 32 * 1024 * 1024 + 4096;
+// Keep eight full encrypted 16 MiB read windows, including framing overhead.
+// Shared by mounted FUSE eviction and idle cache maintenance.
+pub(crate) const DRIVE_CACHE_BYTES: u64 = 128 * 1024 * 1024 + 32 * 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -785,7 +786,7 @@ mod tests {
 
     /// Diagnostic-only cost profile of the *actual* cache-pruning code. The
     /// timing data is printed under --nocapture and has no flaky time limit.
-    /// All input files are private tiny .bin files, below the 32 MiB policy.
+    /// All input files are private tiny .bin files, below the 128 MiB policy.
     /// This does NOT measure FUSE or Telegram/cloud throughput.
     #[test]
     fn profile_prune_work_for_many_small_cached_project_files() {

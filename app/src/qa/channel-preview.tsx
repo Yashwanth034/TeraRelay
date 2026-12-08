@@ -102,6 +102,7 @@ function Preview() {
       setActiveFolderId={id=>{setActive(id);setSelected(null);setDestination('')}}
       onDrop={(e,id)=>{e.preventDefault();add(e.dataTransfer.files,id)}}
       onDelete={erase} onRename={rename} onToggleVisibility={()=>toast.info('Visibility requires live Telegram')}
+      onCopyInvite={()=>toast.info('Invite links require a live Telegram connection')}
       onCreate={create} onJoinChannel={()=>toast.info('No real Telegram connection in this browser preview')}
       isSyncing={false} isConnected={true}
       onSync={()=>toast.info('Mock preview: no Telegram sync')}

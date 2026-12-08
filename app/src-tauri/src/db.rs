@@ -54,6 +54,98 @@ fn migrate_chunk_message_index(conn: &sqlite::Connection) -> Result<(), sqlite::
     )
 }
 
+/// Additive, local-only movie/TV metadata. Telegram messages are never
+/// rewritten: posters and matches live beside the existing listing data and
+/// are keyed by stable logical-file identity when one is available.
+pub(crate) fn init_media_metadata_schema(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS media_metadata (
+            media_key TEXT PRIMARY KEY NOT NULL,
+            channel_id INTEGER,
+            media_type TEXT NOT NULL DEFAULT 'movie',
+            title TEXT NOT NULL,
+            original_title TEXT,
+            year INTEGER,
+            season INTEGER,
+            episode INTEGER,
+            overview TEXT,
+            poster_path TEXT,
+            backdrop_path TEXT,
+            genres_json TEXT NOT NULL DEFAULT '[]',
+            runtime_minutes INTEGER,
+            rating REAL,
+            vote_count INTEGER,
+            tmdb_id INTEGER,
+            match_state TEXT NOT NULL DEFAULT 'auto',
+            match_confidence REAL,
+            custom_sha256 TEXT,
+            sync_source TEXT NOT NULL DEFAULT 'local',
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS media_metadata_aliases (
+            alias TEXT PRIMARY KEY NOT NULL,
+            media_key TEXT NOT NULL,
+            FOREIGN KEY(media_key) REFERENCES media_metadata(media_key) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_media_metadata_channel
+            ON media_metadata(channel_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_media_metadata_tmdb
+            ON media_metadata(media_type, tmdb_id);
+        CREATE TABLE IF NOT EXISTS channel_media_settings (
+            channel_id INTEGER PRIMARY KEY NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'mixed',
+            auto_match INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS media_metadata_meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        );",
+    )?;
+
+    // One-time correction for channels created by the first poster build,
+    // which stored auto_match = 0 even though posters now fetch by default.
+    // Personal channels are never opted in. A later user choice is preserved.
+    let already_migrated = {
+        let mut statement = conn
+            .prepare("SELECT value FROM media_metadata_meta WHERE key = 'poster_auto_match_v2'")?;
+        statement.next()? == sqlite::State::Row
+    };
+    if !already_migrated {
+        conn.execute(
+            "UPDATE channel_media_settings
+                SET auto_match = 1,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+              WHERE mode <> 'personal';
+             INSERT OR REPLACE INTO media_metadata_meta(key, value)
+              VALUES ('poster_auto_match_v2', '1');",
+        )?;
+    }
+
+    // Shared poster snapshots add provenance columns. Existing manual/custom
+    // posters stay marked as local overrides, so a snapshot can never silently
+    // replace a choice the user already made.
+    let has_column = |name: &str| -> Result<bool, sqlite::Error> {
+        let mut statement = conn.prepare("PRAGMA table_info(media_metadata)")?;
+        while statement.next()? == sqlite::State::Row {
+            if statement.read::<String, _>("name")? == name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !has_column("custom_sha256")? {
+        conn.execute("ALTER TABLE media_metadata ADD COLUMN custom_sha256 TEXT")?;
+    }
+    if !has_column("sync_source")? {
+        conn.execute(
+            "ALTER TABLE media_metadata
+               ADD COLUMN sync_source TEXT NOT NULL DEFAULT 'local'",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn init_db(app: &AppHandle) -> Result<DbConnection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -219,6 +311,9 @@ pub fn init_db(app: &AppHandle) -> Result<DbConnection, String> {
             ));
         }
     }
+
+    init_media_metadata_schema(&conn)
+        .map_err(|e| format!("Failed to initialize local movie metadata tables: {e}"))?;
 
     log::info!("SQLite database initialized successfully using sqlite crate.");
     Ok(Arc::new(Mutex::new(conn)))

@@ -1536,7 +1536,8 @@ async fn run_owned_command(
     let mut owned = spawn_import_command(command)?;
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
     let mut last_bytes = directory_size(output_dir);
-    let mut last_time = std::time::Instant::now();
+    let mut last_scan_at = std::time::Instant::now();
+    let mut last_speed = 0u64;
     loop {
         tokio::select! {
             result = &mut owned.output => {
@@ -1552,15 +1553,25 @@ async fn run_owned_command(
                 }
             }
             _ = interval.tick() => {
-                let current = directory_size(output_dir);
                 let now = std::time::Instant::now();
-                let elapsed = now.duration_since(last_time).as_secs_f64();
-                let speed = if elapsed > 0.0 {
-                    (current.saturating_sub(last_bytes) as f64 / elapsed) as u64
-                } else { 0 };
-                emit_import_progress(app_handle, job_id, "downloading", current, total_hint, speed, Some(selection_id));
-                last_bytes = current;
-                last_time = now;
+                if now.duration_since(last_scan_at) >= std::time::Duration::from_secs(2) {
+                    let current = directory_size(output_dir);
+                    let elapsed = now.duration_since(last_scan_at).as_secs_f64();
+                    last_speed = if elapsed > 0.0 {
+                        (current.saturating_sub(last_bytes) as f64 / elapsed) as u64
+                    } else { 0 };
+                    last_bytes = current;
+                    last_scan_at = now;
+                }
+                emit_import_progress(
+                    app_handle,
+                    job_id,
+                    "downloading",
+                    last_bytes,
+                    total_hint,
+                    last_speed,
+                    Some(selection_id),
+                );
             }
         }
     }

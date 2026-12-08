@@ -6,6 +6,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { QueueItem, TelegramFile, TransferEngine } from '../types';
 import { isAndroidPlatform, isIOSPlatform, showFileDialogFallback, pickWithFallback, formatBytes } from '../utils';
+import { androidTransferNotice } from '../androidTransferNotice';
 
 import { useFastTransferAuth } from '../context/FastTransferAuthContext';
 import { useTransferMethod } from '../context/TransferMethodContext';
@@ -413,12 +414,21 @@ export function useFileUpload(
     useEffect(() => {
         if (!isAndroidPlatform) return;
 
-        const hasActiveUploads = uploadQueue.some(i => i.status === 'uploading' || i.status === 'pending');
-        if (hasActiveUploads) {
-            invoke('cmd_start_foreground_service').catch(() => {});
-        } else if (initialized) {
-            invoke('cmd_stop_foreground_service').catch(() => {});
-        }
+        const notice = androidTransferNotice('Upload', uploadQueue.map(item => ({
+            status: item.status,
+            name: item.uploadGroupRelativePath || item.driveFileName || item.path.split(/[/\\]/).pop() || 'file',
+            progress: item.progress,
+            done: item.uploadedBytes,
+            total: item.totalBytes,
+            speed: item.speedBytesPerSec,
+        })));
+        invoke('cmd_set_upload_foreground', {
+            active: notice.active,
+            title: notice.title,
+            body: notice.body,
+            progress: notice.progress,
+            paused: notice.paused,
+        }).catch(() => {});
     }, [uploadQueue, initialized]);
 
     /** Clean up temp zip file if the item was created from a folder */
@@ -430,6 +440,13 @@ export function useFileUpload(
                 // Best-effort cleanup
             }
         }
+    };
+
+    const cleanupTransferPartials = (item: QueueItem) => {
+        void invoke('cmd_cleanup_transfer_partials', {
+            transferId: item.id,
+            destination: item.path || undefined,
+        }).catch(() => {});
     };
 
     const persistRemoteImportOutcome = async (
@@ -815,6 +832,10 @@ export function useFileUpload(
                         error: 'Transfer setup was cancelled. Resume when you are ready to finish setup.',
                         speedBytesPerSec: 0,
                     } : i));
+                } else if (!completed && errMsg.includes('Transfer cancelled')
+                    && queueRef.current.find(i => i.id === workingItem.id)?.status === 'pending') {
+                    // Stale cancellation from a pause/resume or retry. The new
+                    // worker owns this transfer id now.
                 } else if (!completed && errMsg.includes('Transfer cancelled')) {
                     await persistRemoteImportOutcome(workingItem, { status: 'cancelled' }).catch(() => {});
                     setUploadQueue(q => q.map(i => i.id === workingItem.id
@@ -1173,7 +1194,11 @@ export function useFileUpload(
             if (activeIdsRef.current.has(item.id)) {
                 pausedRef.current.delete(item.id);
                 cancelledRef.current.add(item.id);
-                invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
+                invoke('cmd_cancel_transfer', { transferId: item.id })
+                    .then(() => cleanupTransferPartials(item))
+                    .catch(() => {});
+            } else {
+                cleanupTransferPartials(item);
             }
         }
         setUploadQueue(q => q
@@ -1192,13 +1217,43 @@ export function useFileUpload(
         if (activeIdsRef.current.has(id)) {
             pausedRef.current.delete(id);
             cancelledRef.current.add(id);
-            invoke('cmd_cancel_transfer', { transferId: id }).catch(() => {});
+            invoke('cmd_cancel_transfer', { transferId: id })
+                .then(() => cleanupTransferPartials(item))
+                .catch(() => {});
+        } else {
+            cleanupTransferPartials(item);
         }
         setUploadQueue(q => item.status === 'pending' && !item.uploadGroupId
             ? q.filter(i => i.id !== id)
             : q.map(i => i.id === id ? { ...i, status: 'cancelled' as const, speedBytesPerSec: 0 } : i));
         void finishCancellation([item]);
     };
+
+    useEffect(() => {
+        const onAction = (event: Event) => {
+            const action = (event as CustomEvent<string>).detail;
+            if (action === 'pause') {
+                setUploadQueue(q => q.map(item => {
+                    if (item.status === 'uploading' || item.status === 'downloading') {
+                        pausedRef.current.add(item.id);
+                        invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
+                        return { ...item, status: 'pausing' as const, speedBytesPerSec: 0 };
+                    }
+                    if (item.status === 'pending') return { ...item, status: 'paused' as const, speedBytesPerSec: 0 };
+                    return item;
+                }));
+            } else if (action === 'resume') {
+                setUploadQueue(q => q.map(item => {
+                    if (item.status !== 'paused' && item.status !== 'pausing') return item;
+                    pausedRef.current.delete(item.id);
+                    cancelledRef.current.delete(item.id);
+                    return { ...item, status: 'pending' as const, error: undefined, speedBytesPerSec: 0 };
+                }));
+            }
+        };
+        window.addEventListener('terarelay-transfer-action', onAction);
+        return () => window.removeEventListener('terarelay-transfer-action', onAction);
+    }, []);
 
     const pauseItem = (id: string) => {
         setUploadQueue(q => {
@@ -1213,8 +1268,10 @@ export function useFileUpload(
     };
 
     const resumeItem = (id: string) => {
+        pausedRef.current.delete(id);
+        cancelledRef.current.delete(id);
         setUploadQueue(q => q.map(i =>
-            i.id === id && i.status === 'paused'
+            i.id === id && (i.status === 'paused' || i.status === 'pausing')
                 ? { ...i, status: 'pending' as const, error: undefined, speedBytesPerSec: 0 }
                 : i
         ));
@@ -1251,9 +1308,14 @@ export function useFileUpload(
 
     const resumeGroup = (groupId: string) => {
         const pausedIds = new Set(queueRef.current
-            .filter(item => item.uploadGroupId === groupId && item.status === 'paused')
+            .filter(item => item.uploadGroupId === groupId
+                && (item.status === 'paused' || item.status === 'pausing'))
             .map(item => item.id));
         if (pausedIds.size === 0) return;
+        for (const id of pausedIds) {
+            pausedRef.current.delete(id);
+            cancelledRef.current.delete(id);
+        }
         setUploadQueue(q => q.map(item => pausedIds.has(item.id)
             ? { ...item, status: 'pending' as const, error: undefined, speedBytesPerSec: 0 }
             : item
@@ -1284,6 +1346,8 @@ export function useFileUpload(
     };
 
     const retryItem = (id: string) => {
+        pausedRef.current.delete(id);
+        cancelledRef.current.delete(id);
         setUploadQueue(q => q.map(i =>
             i.id === id && (i.status === 'error' || i.status === 'cancelled')
                 ? {
@@ -1306,7 +1370,10 @@ export function useFileUpload(
         const next = queueRef.current.filter(i => i.id !== id);
         setUploadQueue(next);
         void persist(next)
-            .then(() => cleanupTempZip(item))
+            .then(async () => {
+                await cleanupTempZip(item);
+                cleanupTransferPartials(item);
+            })
             .catch(error => {
                 setUploadQueue(current => current.some(i => i.id === id) ? current : [...current, item]);
                 toast.error(`Could not dismiss upload: ${error}`);
@@ -1320,7 +1387,9 @@ export function useFileUpload(
         )) return;
         const next = queueRef.current.filter(item => item.uploadGroupId !== groupId);
         setUploadQueue(next);
-        void persist(next).catch(error => {
+        void persist(next).then(() => {
+            for (const item of group) cleanupTransferPartials(item);
+        }).catch(error => {
             setUploadQueue(current => {
                 const missing = group.filter(item => !current.some(candidate => candidate.id === item.id));
                 return missing.length ? [...current, ...missing] : current;

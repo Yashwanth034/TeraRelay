@@ -1946,6 +1946,7 @@ mod seek_playback_tests {
             &data.sizes.clone(),
             "video/x-matroska",
             &req,
+            None,
             move |ranges| {
                 async_stream::stream! {
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};

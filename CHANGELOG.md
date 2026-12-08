@@ -4,6 +4,26 @@ All notable public changes to TeraRelay are documented here.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-08
+
+### Desktop media library
+- Improve poster metadata persistence and artwork reuse across channel switches with bounded lazy loading, shared caching, and safer cache cleanup.
+- Add desktop poster grids, poster matching, and snapshot generation support.
+- Improve media metadata loading and retain useful metadata while navigating between channels.
+
+### Channels, search, and playback
+- Add universal search and improve desktop channel navigation, folder views, and shared-channel handling.
+- Improve external-player integration and channel-scoped video playback.
+- Strengthen media identity, metadata synchronization, and playback recovery.
+
+### Reliability and interface
+- Harden Drive metadata, file operations, upload/download recovery, and account/session transitions.
+- Refine desktop navigation, dialogs, theme behavior, accessibility, and localization.
+- Update dependency locks and regression coverage for desktop media, search, and transfer behavior.
+
+### Linux-only release
+- Publish Linux x86_64 desktop packages only. Windows, macOS, Android, and iOS release builds/installers remain withheld.
+
 ## [0.2.6] - 2026-11-23
 
 ### Security

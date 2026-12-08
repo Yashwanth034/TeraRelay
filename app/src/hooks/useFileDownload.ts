@@ -5,6 +5,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { DownloadItem, TelegramFile } from '../types';
 import { isAndroidPlatform, isIOSPlatform, showFileDialogFallback, pickWithFallback, sanitizeFilename } from '../utils';
+import { androidTransferNotice } from '../androidTransferNotice';
 
 import { useFastTransferAuth } from '../context/FastTransferAuthContext';
 import { useTransferMethod } from '../context/TransferMethodContext';
@@ -34,6 +35,14 @@ export function useFileDownload(store: Store | null) {
     const { ensureFastTransferReady } = useFastTransferAuth();
     const { chooseTransferMethod } = useTransferMethod();
 
+    const cleanupTransferPartials = (item: DownloadItem) => {
+        void invoke('cmd_cleanup_transfer_partials', {
+            transferId: item.id,
+            destination: item.savePath || undefined,
+            messageId: item.messageId,
+        }).catch(() => {});
+    };
+
     // Listen for progress events from Rust
     useEffect(() => {
         let unlisten: UnlistenFn | undefined;
@@ -58,6 +67,25 @@ export function useFileDownload(store: Store | null) {
         const next = nextSequentialTransfer(downloadQueue, activeIdsRef.current);
         if (next) void processItem(next);
     }, [downloadQueue, initialized, durable]);
+
+    useEffect(() => {
+        if (!isAndroidPlatform) return;
+        const notice = androidTransferNotice('Download', downloadQueue.map(item => ({
+            status: item.status,
+            name: item.filename,
+            progress: item.progress,
+            done: item.downloadedBytes,
+            total: item.totalBytes,
+            speed: item.speedBytesPerSec,
+        })));
+        invoke('cmd_set_download_foreground', {
+            active: notice.active,
+            title: notice.title,
+            body: notice.body,
+            progress: notice.progress,
+            paused: notice.paused,
+        }).catch(() => {});
+    }, [downloadQueue]);
 
     const processItem = async (item: DownloadItem) => {
         if (activeIdsRef.current.has(item.id)) return;
@@ -145,6 +173,10 @@ export function useFileDownload(store: Store | null) {
                         error: 'Transfer setup was cancelled. Resume when you are ready to finish setup.',
                         speedBytesPerSec: 0,
                     } : i));
+                } else if (!completed && errMsg.includes('Transfer cancelled')
+                    && queueRef.current.find(i => i.id === item.id)?.status === 'pending') {
+                    // Pause followed by an immediate resume: the old transport's
+                    // cancellation arrived after the replacement was queued.
                 } else if (!completed && errMsg.includes('Transfer cancelled')) {
                     setDownloadQueue(q => q.map(i => i.id === item.id ? { ...i, status: 'cancelled', speedBytesPerSec: 0 } : i));
                 } else {
@@ -249,7 +281,13 @@ export function useFileDownload(store: Store | null) {
     };
 
     const clearFinished = () => {
-        setDownloadQueue(q => q.filter(i => i.status !== 'success'));
+        const terminal = queueRef.current.filter(i =>
+            i.status === 'success' || i.status === 'error' || i.status === 'cancelled');
+        if (terminal.length === 0) return;
+        const next = queueRef.current.filter(i => !terminal.includes(i));
+        setDownloadQueue(next);
+        void persist(next).catch(error => toast.error(`Could not clear downloads: ${error}`));
+        for (const item of terminal) cleanupTransferPartials(item);
     };
 
     const finishCancellation = async (items: DownloadItem[]) => {
@@ -279,7 +317,11 @@ export function useFileDownload(store: Store | null) {
             if (activeIdsRef.current.has(item.id)) {
                 pausedRef.current.delete(item.id);
                 cancelledRef.current.add(item.id);
-                invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
+                invoke('cmd_cancel_transfer', { transferId: item.id })
+                    .then(() => cleanupTransferPartials(item))
+                    .catch(() => {});
+            } else {
+                cleanupTransferPartials(item);
             }
         }
         setDownloadQueue(q => q
@@ -297,13 +339,43 @@ export function useFileDownload(store: Store | null) {
         if (activeIdsRef.current.has(id)) {
             pausedRef.current.delete(id);
             cancelledRef.current.add(id);
-            invoke('cmd_cancel_transfer', { transferId: id }).catch(() => {});
+            invoke('cmd_cancel_transfer', { transferId: id })
+                .then(() => cleanupTransferPartials(item))
+                .catch(() => {});
+        } else {
+            cleanupTransferPartials(item);
         }
         setDownloadQueue(q => item.status === 'pending'
             ? q.filter(i => i.id !== id)
             : q.map(i => i.id === id ? { ...i, status: 'cancelled' as const, speedBytesPerSec: 0 } : i));
         void finishCancellation([item]);
     };
+
+    useEffect(() => {
+        const onAction = (event: Event) => {
+            const action = (event as CustomEvent<string>).detail;
+            if (action === 'pause') {
+                setDownloadQueue(q => q.map(item => {
+                    if (item.status === 'downloading') {
+                        pausedRef.current.add(item.id);
+                        invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
+                        return { ...item, status: 'pausing' as const, speedBytesPerSec: 0 };
+                    }
+                    if (item.status === 'pending') return { ...item, status: 'paused' as const, speedBytesPerSec: 0 };
+                    return item;
+                }));
+            } else if (action === 'resume') {
+                setDownloadQueue(q => q.map(item => {
+                    if (item.status !== 'paused' && item.status !== 'pausing') return item;
+                    pausedRef.current.delete(item.id);
+                    cancelledRef.current.delete(item.id);
+                    return { ...item, status: 'pending' as const, error: undefined, speedBytesPerSec: 0 };
+                }));
+            }
+        };
+        window.addEventListener('terarelay-transfer-action', onAction);
+        return () => window.removeEventListener('terarelay-transfer-action', onAction);
+    }, []);
 
     const pauseItem = (id: string) => {
         setDownloadQueue(q => {
@@ -318,14 +390,18 @@ export function useFileDownload(store: Store | null) {
     };
 
     const resumeItem = (id: string) => {
+        pausedRef.current.delete(id);
+        cancelledRef.current.delete(id);
         setDownloadQueue(q => q.map(i =>
-            i.id === id && i.status === 'paused'
+            i.id === id && (i.status === 'paused' || i.status === 'pausing')
                 ? { ...i, status: 'pending' as const, error: undefined, speedBytesPerSec: 0 }
                 : i
         ));
     };
 
     const retryItem = (id: string) => {
+        pausedRef.current.delete(id);
+        cancelledRef.current.delete(id);
         setDownloadQueue(q => q.map(i =>
             i.id === id && (i.status === 'error' || i.status === 'cancelled')
                 ? { ...i, status: 'pending' as const, error: undefined, progress: undefined, downloadedBytes: undefined, totalBytes: undefined, speedBytesPerSec: undefined }
@@ -338,7 +414,7 @@ export function useFileDownload(store: Store | null) {
         if (!item || !['success', 'error', 'cancelled'].includes(item.status)) return;
         const next = queueRef.current.filter(i => i.id !== id);
         setDownloadQueue(next);
-        void persist(next).catch(error => {
+        void persist(next).then(() => cleanupTransferPartials(item)).catch(error => {
             setDownloadQueue(current => current.some(i => i.id === id) ? current : [...current, item]);
             toast.error(`Could not dismiss download: ${error}`);
         });

@@ -1,17 +1,50 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { load, type Store } from '@tauri-apps/plugin-store';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useConfirm } from '../context/ConfirmContext';
-import { TelegramFolder, FolderGroup, TeraChannelInviteInfo, JoinChannelResult } from '../types';
+import { TelegramFile, TelegramFolder, FolderGroup, TeraChannelInviteInfo, JoinChannelResult } from '../types';
 import { useNetworkStatus } from './useNetworkStatus';
+
+// A stuck Telegram/native call must never leave the Sync spinner rotating
+// forever. The underlying promise is still allowed to settle harmlessly.
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<T>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
+// Module scope survives React StrictMode double-mounts and dashboard swaps.
+// Backgrounding the app must not start another sync: only a fresh process or
+// an explicit reset after logout/new login may do that.
+const sessionSyncState = {
+    startupAttempted: false,
+    startupSucceeded: false,
+    recoveryRetryUsed: false,
+};
+
+export function resetSessionSyncState() {
+    sessionSyncState.startupAttempted = false;
+    sessionSyncState.startupSucceeded = false;
+    sessionSyncState.recoveryRetryUsed = false;
+}
 
 export function useTelegramConnection(onLogoutParent: () => void) {
     const queryClient = useQueryClient();
     const { confirm } = useConfirm();
 
     const [folders, setFolders] = useState<TelegramFolder[]>([]);
+    const [folderFileCounts, setFolderFileCounts] = useState<Record<number, number>>({});
     const [groups, setGroups] = useState<FolderGroup[]>([]);
     const [activeFolderId, setActiveFolderId] = useState<number | null>(null);
     const [store, setStore] = useState<Store | null>(null);
@@ -19,10 +52,15 @@ export function useTelegramConnection(onLogoutParent: () => void) {
     const [isConnected, setIsConnected] = useState(true);
 
     const networkIsOnline = useNetworkStatus();
-    const handleSyncFoldersRef = useRef<((silentParam?: boolean | unknown) => Promise<void>) | null>(null);
-    // Bootstrap the Telegram-backed registry on the first scan, including
-    // automatic startup scans. An explicit Sync can always refresh it later.
-    const sharedRegistryBootstrappedRef = useRef(false);
+    const handleSyncFoldersRef = useRef<((silentParam?: boolean | unknown) => Promise<boolean>) | null>(null);
+    const syncInFlightRef = useRef(false);
+    // Remote registry/metadata work is expensive and can hang on a poor
+    // Telegram connection. Run it once per session in the background so the
+    // Sync spinner only covers the fast local folder refresh.
+    const registryRestoreAttemptedRef = useRef(false);
+    const driveMetadataAttemptedRef = useRef(false);
+    const backgroundSyncStartedRef = useRef(false);
+    const channelPrefetchStartedRef = useRef(false);
     const restoredLogicalFoldersRef = useRef(new Set<number>());
 
     // Fetch groups list from DB
@@ -33,6 +71,37 @@ export function useTelegramConnection(onLogoutParent: () => void) {
         } catch (e) {
             console.error("Failed to fetch folder groups:", e);
         }
+    }, []);
+
+    const refreshFolderFileCounts = useCallback(async (folderIds: number[]) => {
+        try {
+            const counts = await invoke<Record<number, number>>('cmd_get_cached_channel_file_counts', {
+                folderIds,
+            });
+            setFolderFileCounts(counts);
+            return counts;
+        } catch {
+            return {} as Record<number, number>;
+        }
+    }, []);
+
+    useEffect(() => {
+        let unlisten: (() => void) | undefined;
+        let disposed = false;
+        void listen<{ folder_id: number | null; files: TelegramFile[]; file_count?: number }>('files-updated', ({ payload }) => {
+            if (payload.folder_id === null) return;
+            setFolderFileCounts(previous => ({
+                ...previous,
+                [payload.folder_id as number]: payload.file_count ?? payload.files.length,
+            }));
+        }).then(stop => {
+            if (disposed) stop();
+            else unlisten = stop;
+        }).catch(error => console.warn('Could not subscribe to channel file counts:', error));
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
     }, []);
 
     // Load persisted store and restore saved folders.
@@ -57,10 +126,12 @@ export function useTelegramConnection(onLogoutParent: () => void) {
                     restoredFolders = await _store.get<TelegramFolder[]>('folders') || [];
                 }
                 const savedActiveFolderId = await savedFolder;
-                const validActiveFolderId = savedActiveFolderId != null
-                    && restoredFolders.some(folder => folder.id === savedActiveFolderId)
+                const savedIsValid = savedActiveFolderId != null
+                    && restoredFolders.some(folder => folder.id === savedActiveFolderId);
+                // Show channels immediately; counts can load in background.
+                const validActiveFolderId = savedIsValid
                     ? savedActiveFolderId
-                    : null;
+                    : restoredFolders[0]?.id ?? null;
 
                 restoredLogicalFoldersRef.current = new Set(
                     restoredFolders.filter(folder => !!folder.role).map(folder => folder.id),
@@ -69,6 +140,13 @@ export function useTelegramConnection(onLogoutParent: () => void) {
                 setActiveFolderId(validActiveFolderId);
                 setStore(_store);
                 void fetchGroups();
+                void refreshFolderFileCounts(restoredFolders.map(folder => folder.id)).then((counts) => {
+                    if (savedIsValid || !restoredFolders.length) return;
+                    const firstPopulated = restoredFolders.find(folder => (counts[folder.id] ?? 0) > 0);
+                    if (firstPopulated && firstPopulated.id !== restoredFolders[0]?.id) {
+                        setActiveFolderId((current) => current === restoredFolders[0]?.id ? firstPopulated.id : current);
+                    }
+                });
 
                 if (savedActiveFolderId !== validActiveFolderId) {
                     await _store.set('activeFolderId', validActiveFolderId);
@@ -79,40 +157,41 @@ export function useTelegramConnection(onLogoutParent: () => void) {
             }
         };
         initStore();
-    }, [fetchGroups]);
+    }, [fetchGroups, refreshFolderFileCounts]);
 
-    // Consolidated mount-sync + visibility-change listener
+    // One startup sync per authenticated session. Returning from the
+    // background, window focus, and later network recoveries must never show
+    // the Sync spinner again; only the explicit button may do that.
     useEffect(() => {
         if (!store || !isConnected) return;
 
         const syncAndRefresh = async (initial: boolean) => {
-            if (!handleSyncFoldersRef.current) return;
-            await handleSyncFoldersRef.current(true);
+            if (!handleSyncFoldersRef.current || syncInFlightRef.current) return;
+            const succeeded = await handleSyncFoldersRef.current(true);
+            if (initial && succeeded) sessionSyncState.startupSucceeded = true;
+            if (!initial) return;
             void queryClient.invalidateQueries({
                 queryKey: ['files'],
                 // Startup already loads the selected channel. Shared or not-yet
                 // indexed channels can change scope after the registry sync.
                 predicate: query => {
                     const folderId = query.queryKey[1];
-                    return !initial || query.state.status === 'error'
+                    return query.state.status === 'error'
                         || (typeof folderId === 'number'
                             && (folderId < 0 || !restoredLogicalFoldersRef.current.has(folderId)));
                 },
             });
         };
 
-        void syncAndRefresh(true);
-
-        const handleVisibilityChange = () => {
-            if (document.visibilityState === 'visible') {
-                void syncAndRefresh(false);
-            }
-        };
-
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-        return () => {
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
-        };
+        if (!sessionSyncState.startupAttempted) {
+            sessionSyncState.startupAttempted = true;
+            void syncAndRefresh(true);
+        } else if (!sessionSyncState.startupSucceeded && !sessionSyncState.recoveryRetryUsed) {
+            // Only one deferred retry after an offline/failed startup; never on
+            // every reconnect or resume.
+            sessionSyncState.recoveryRetryUsed = true;
+            void syncAndRefresh(false);
+        }
     }, [store, isConnected, queryClient]);
 
     useEffect(() => {
@@ -130,7 +209,11 @@ export function useTelegramConnection(onLogoutParent: () => void) {
             }
 
             await invoke('cmd_logout');
-            sharedRegistryBootstrappedRef.current = false;
+            resetSessionSyncState();
+            registryRestoreAttemptedRef.current = false;
+            driveMetadataAttemptedRef.current = false;
+            backgroundSyncStartedRef.current = false;
+            channelPrefetchStartedRef.current = false;
             await invoke('cmd_clean_cache');
             // A new Telegram login must not momentarily show the previous
             // account's cached Premium/Free status.
@@ -150,25 +233,86 @@ export function useTelegramConnection(onLogoutParent: () => void) {
         }
     };
 
-    const handleSyncFolders = async (silentParam?: boolean | unknown) => {
+    const handleSyncFolders = async (silentParam?: boolean | unknown): Promise<boolean> => {
         const silent = silentParam === true;
-        if (!store) return;
+        if (!store || syncInFlightRef.current) return false;
+        syncInFlightRef.current = true;
         setIsSyncing(true);
+        let success = false;
         try {
-            if (!silent || !sharedRegistryBootstrappedRef.current) {
-                // A new device must restore the remote registry BEFORE scanning
-                // physical channels, even on a silent startup refresh.
-                try {
-                    await invoke('cmd_drive_sync_metadata');
-                    sharedRegistryBootstrappedRef.current = true;
-                } catch (error) {
-                    if (!silent) {
-                        toast.warning('Shared-channel cross-device metadata could not be refreshed: ' + error);
+            // Remote registry/scan/discovery commands can take tens of seconds
+            // (or hang) on Telegram. Start them once in a detached task and let
+            // the spinner stop as soon as the local folder DB is refreshed.
+            if (!backgroundSyncStartedRef.current) {
+                backgroundSyncStartedRef.current = true;
+                void (async () => {
+                    if (!registryRestoreAttemptedRef.current) {
+                        registryRestoreAttemptedRef.current = true;
+                        try {
+                            await withTimeout(
+                                invoke('cmd_drive_sync_shared_channel_registry'),
+                                30_000,
+                                'Shared-channel registry restore',
+                            );
+                        } catch (error) {
+                            console.warn('Shared-channel registry restore failed:', error);
+                        }
                     }
-                }
+                    if (!driveMetadataAttemptedRef.current) {
+                        driveMetadataAttemptedRef.current = true;
+                        try {
+                            await withTimeout(
+                                invoke('cmd_drive_sync_metadata'),
+                                30_000,
+                                'Drive metadata sync',
+                            );
+                        } catch (error) {
+                            console.warn('Drive metadata sync unavailable:', error);
+                        }
+                    }
+                    try {
+                        await withTimeout(invoke('cmd_scan_folders'), 120_000, 'Channel scan');
+                    } catch (error) {
+                        console.warn('Channel scan failed:', error);
+                    }
+                    // Some shared views are created locally but never published
+                    // when the cloud Drive index is blocked by a collision.
+                    try {
+                        await withTimeout(
+                            invoke('cmd_discover_shared_channels_from_storage'),
+                            120_000,
+                            'Shared-channel discovery',
+                        );
+                    } catch (error) {
+                        console.warn('Shared-channel discovery failed:', error);
+                    }
+                    try {
+                        const refreshed = await withTimeout(
+                            invoke<TelegramFolder[]>('cmd_get_enriched_folders'),
+                            30_000,
+                            'Background folder refresh',
+                        );
+                        setFolders(refreshed);
+                        void refreshFolderFileCounts(refreshed.map(folder => folder.id));
+                    } catch (error) {
+                        console.warn('Background folder refresh failed:', error);
+                    }
+                })();
             }
-            const foundFolders = await invoke<TelegramFolder[]>('cmd_scan_folders');
+            const foundFolders = await withTimeout(
+                invoke<TelegramFolder[]>('cmd_get_enriched_folders'),
+                30_000,
+                'Folder refresh',
+            );
             setFolders(foundFolders);
+            const folderIds = foundFolders.map(folder => folder.id);
+            void refreshFolderFileCounts(folderIds);
+            if (!channelPrefetchStartedRef.current) {
+                channelPrefetchStartedRef.current = true;
+                void invoke('cmd_prefetch_channel_listings', { folderIds })
+                    .then(() => refreshFolderFileCounts(folderIds))
+                    .catch(error => console.warn('Channel listing prefetch failed:', error));
+            }
             await store.set('folders', foundFolders);
             if (activeFolderId !== null && !foundFolders.some(folder => folder.id === activeFolderId)) {
                 setActiveFolderId(null);
@@ -177,13 +321,17 @@ export function useTelegramConnection(onLogoutParent: () => void) {
             await store.save();
             await fetchGroups();
             if (!silent) {
-                toast.success("Folders and groups synchronized.");
+                toast.success("Channels refreshed. Deeper scan continues in background.");
             }
+            success = true;
+            return success;
         } catch (e) {
             if (!silent) {
                 toast.error("Sync failed: " + e);
             }
+            return false;
         } finally {
+            syncInFlightRef.current = false;
             setIsSyncing(false);
         }
     };
@@ -340,23 +488,29 @@ export function useTelegramConnection(onLogoutParent: () => void) {
             const joined = await invoke<JoinChannelResult>('cmd_join_tera_channel', {
                 invite: invite.trim(),
             });
+            const joinedFolders = joined.folders?.length ? joined.folders : [joined.folder];
+            const joinedIds = new Set(joinedFolders.map(folder => folder.id));
 
             const updated = [
-                ...folders.filter(f => f.id !== joined.folder.id),
-                joined.folder,
+                ...folders.filter(folder => !joinedIds.has(folder.id)),
+                ...joinedFolders,
             ].sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0));
 
             setFolders(updated);
-            setActiveFolderId(joined.folder.id);
+            setActiveFolderId(joinedFolders[0].id);
             await store.set('folders', updated);
-            await store.set('activeFolderId', joined.folder.id);
+            await store.set('activeFolderId', joinedFolders[0].id);
             await store.save();
-            queryClient.invalidateQueries({ queryKey: ['files', joined.folder.id] });
+            for (const folder of joinedFolders) {
+                queryClient.invalidateQueries({ queryKey: ['files', folder.id] });
+            }
 
             toast.success(
-                joined.already_joined
-                    ? `Channel "${joined.folder.name}" is ready.`
-                    : `Joined TeraRelay channel "${joined.folder.name}".`
+                joinedFolders.length > 1
+                    ? `Joined ${joinedFolders.length} channels.`
+                    : joined.already_joined
+                        ? `Channel "${joinedFolders[0].name}" is ready.`
+                        : `Joined TeraRelay channel "${joinedFolders[0].name}".`
             );
             return joined;
         } catch (e) {
@@ -448,6 +602,7 @@ export function useTelegramConnection(onLogoutParent: () => void) {
     return {
         store,
         folders,
+        folderFileCounts,
         groups,
         activeFolderId,
         setActiveFolderId: handleSetActiveFolderId,

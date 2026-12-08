@@ -41,7 +41,15 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
         current?.resolve(engine);
     }, []);
 
-    const chooseTransferMethod = useCallback((action: 'upload' | 'download') => {
+    const chooseTransferMethod = useCallback(async (action: 'upload' | 'download') => {
+        let supported = tdlibSupported;
+        if (supported === null) {
+            supported = await invoke<boolean>('cmd_tdlib_transfer_supported').catch(() => false);
+            setTdlibSupported(supported);
+        }
+        // The desktop C++ engine does not exist on a phone. Always use the
+        // parallel transfer path there instead of asking or falling back slow.
+        if (!supported) return 'boost' as TransferEngine;
         // A native file picker or a rapid double click must never open two
         // competing engine dialogs. Resolve any abandoned request as cancelled.
         if (pendingRef.current) {
@@ -52,7 +60,7 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
             pendingRef.current = choice;
             setPending(choice);
         });
-    }, []);
+    }, [tdlibSupported]);
 
     return (
         <TransferMethodContext.Provider value={{ chooseTransferMethod }}>

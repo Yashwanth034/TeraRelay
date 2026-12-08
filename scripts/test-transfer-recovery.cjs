@@ -39,7 +39,7 @@ function makeBackend(saved = {}) {
   const db = path.join(fixtures, 'queue-' + ++serial + '.sqlite');
   for (const [kind, items] of Object.entries(saved)) database(db, 'save', kind, items);
   const backend = {
-    db, saves: [], jobs: [], deleted: [], listeners: new Map(), saveHolds: [], failures: 0, authReady: true,
+    db, saves: [], jobs: [], deleted: [], partialCleanups: [], listeners: new Map(), saveHolds: [], cancelHolds: [], failures: 0, authReady: true,
     authCalls: 0, transferChoice: 'tdlib',
     driveSnapshot: { pending: [] }, driveFinalized: [], driveSyncs: 0, driveSyncResults: [], preflightResult: null,
     folderMoves: [], folderMoveFailures: 0, folderPrepCalls: [], activeFolderId: null,
@@ -53,6 +53,7 @@ function makeBackend(saved = {}) {
     saveInFlight: 0, maxSaveInFlight: 0, dialogs: [], filename: path.join(fixtures, 'folder-' + serial + '.zip'),
     read: kind => database(db, 'load', kind),
     holdSave(predicate = () => true) { const gate = deferred(); backend.saveHolds.push({ predicate, gate }); return gate; },
+    holdCancel(predicate = () => true) { const gate = deferred(); backend.cancelHolds.push({ predicate, gate }); return gate; },
     complete(id, error, result = null) {
       const job = backend.jobs.find(j => j.id === id && !j.finished);
       assert.ok(job, 'Fixture transfer was not started: ' + id);
@@ -125,8 +126,19 @@ function makeBackend(saved = {}) {
       }
       if (command === 'cmd_cancel_transfer') {
         const job = backend.jobs.find(j => j.id === args.transferId && !j.finished);
-        if (job) backend.complete(job.id, 'Transfer cancelled');
+        if (job) {
+          const index = backend.cancelHolds.findIndex(h => h.predicate(job));
+          if (index >= 0) {
+            const { gate } = backend.cancelHolds.splice(index, 1)[0];
+            await gate.promise;
+          }
+          if (!job.finished) backend.complete(job.id, 'Transfer cancelled');
+        }
         return null;
+      }
+      if (command === 'cmd_cleanup_transfer_partials') {
+        backend.partialCleanups.push(structuredClone(args));
+        return 0;
       }
       if (command === 'cmd_zip_folder') { fs.writeFileSync(backend.filename, 'folder fixture'); return backend.filename; }
       if (command === 'cmd_delete_temp_zip') {
@@ -1441,6 +1453,85 @@ for (const kind of ['upload', 'download']) test(kind + ' keeps rolling byte/spee
   assert.equal(h.queue[0].speedBytesPerSec, 52428800);
   assert.equal(backend.saves.length, writes, 'Progress events rewrote durable queue metadata');
 }));
+
+test('pausing then immediately resuming a download ignores the stale cancellation and restarts once', () =>
+  withHarness('download', { download: [] }, async (h, backend) => {
+    h.state.queueDownload(19, 'resume-now.mkv', null);
+    await h.flush();
+    const id = h.queue[0].id;
+    assert.equal(backend.jobs.length, 1);
+    const cancelGate = backend.holdCancel(job => job.id === id);
+    h.state.pauseItem(id); await h.flush();
+    assert.equal(h.queue[0].status, 'pausing');
+    h.state.resumeItem(id); await h.flush();
+    assert.equal(h.queue[0].status, 'pending', 'Resume must be immediate while cancellation is in flight');
+    assert.equal(backend.jobs.length, 1, 'A replacement must not start before the old slot is released');
+    cancelGate.resolve(); await h.flush();
+    assert.ok(['pending', 'downloading'].includes(h.queue[0].status), 'Stale cancellation overwrote the resumed transfer');
+    assert.equal(backend.jobs.length, 2, 'Resumed transfer did not start after the slot was released');
+    assert.equal(backend.jobs.filter(job => !job.finished).length, 1);
+    assert.equal(backend.jobs[1].args.req.transfer_id, id);
+  })
+);
+
+test('dismissing or clearing downloads removes their own partial files', () =>
+  withHarness('download', { download: [] }, async (h, backend) => {
+    h.state.queueDownload(21, 'partial.mkv', null);
+    await h.flush();
+    const item = h.queue[0];
+    backend.emit('download-progress', { id: item.id, percent: 60, uploaded_bytes: 60, total_bytes: 100, speed_bytes_per_sec: 7 });
+    await h.flush();
+    backend.complete(item.id, null, null); await h.flush();
+    h.state.dismissItem(item.id); await h.flush();
+    assert.deepEqual(backend.partialCleanups, [{ transferId: item.id, destination: item.savePath }]);
+
+    h.state.queueDownload(22, 'cancelled.mkv', null); await h.flush();
+    const cancelled = h.queue[0];
+    h.state.cancelItem(cancelled.id); await h.flush();
+    backend.partialCleanups.length = 0;
+    h.state.clearFinished(); await h.flush();
+    assert.ok(backend.partialCleanups.some(call => call.transferId === cancelled.id));
+  })
+);
+
+test('dismissing an upload removes its staging partials', () =>
+  withHarness('upload', { upload: [] }, async (h, backend) => {
+    await h.state.handleFolderUpload(); await h.flush();
+    const item = h.queue[0];
+    backend.complete(item.id, 'Transfer cancelled'); await h.flush();
+    backend.partialCleanups.length = 0;
+    backend.deleted.length = 0;
+    h.state.dismissItem(item.id); await h.flush();
+    assert.ok(backend.partialCleanups.some(call => call.transferId === item.id && call.destination === item.path));
+  }, 1, {}, backend => { backend.activeFolderId = 9100001; })
+);
+
+test('boost download paces from network completions and batches staging writes', () => {
+  const source = fs.readFileSync(path.join(root, 'app/src-tauri/src/commands/fs.rs'), 'utf8');
+  assert.match(source, /tokio::sync::mpsc::unbounded_channel::<u64>\(\)/,
+    'Boost download needs a network-completion observation channel');
+  assert.match(source, /network_tx\.send\(bytes\.len\(\) as u64\)/,
+    'Network bytes must be reported before local staging work');
+  assert.match(source, /Some\(network_bytes\) = network_rx\.recv\(\)/,
+    'Pacing must observe network completions in the select loop');
+  assert.match(source, /observation_bytes = observation_bytes\.saturating_add\(network_bytes\)/,
+    'Pacing observations must use network bytes, not disk-commit timing');
+  assert.doesNotMatch(source, /observation_bytes = observation_bytes\.saturating_add\(bytes\)/,
+    'Pacing must not include local staging completions');
+  assert.match(source, /completed\.insert\(chunk_index, bytes\)/,
+    'Completed chunks must retain bytes until a contiguous batch is staged');
+  const batchWrite = /output\s*\.write_region\(first \* chunk_size, &buf\)\s*\.await/;
+  assert.match(source, batchWrite,
+    'A contiguous batch must be written as one staging region');
+  const writeAt = source.search(batchWrite);
+  const confirmAt = source.indexOf('output.confirm_region(first * chunk_size, len)');
+  assert.ok(writeAt >= 0 && confirmAt > writeAt,
+    'Batch bytes must reach disk before their durable checkpoint');
+  assert.doesNotMatch(source, /output\.write_region\(offset, &bytes\)\.await\.map_err\(failed\)\?/,
+    'Per-chunk staging writes must not remain in the Boost download loop');
+  assert.match(source, /const CONFIRM_BATCH_CHUNKS: u64 = 32;/,
+    'Durable checkpoints must cover 16 MiB so hashing and fsync do not cap steady throughput');
+});
 
 (async () => {
   let failures = 0;

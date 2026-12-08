@@ -48,6 +48,7 @@ pub struct TeraChannelInviteInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct JoinChannelResult {
     pub folder: FolderMetadata,
+    pub folders: Vec<FolderMetadata>,
     pub logical_id: String,
     pub role: String,
     pub already_joined: bool,
@@ -314,13 +315,14 @@ pub fn adopt_verified_channel_id(
 fn upsert_joined_logical_channel(
     conn: &sqlite::Connection,
     payload: &ChannelInvitePayload,
+    role: &str,
 ) -> Result<LogicalChannelRecord, String> {
     let now = unix_now();
     let mut stmt = conn
         .prepare(
             "INSERT INTO logical_channels
              (logical_id, backing_channel_id, name, role, storage_version, created_at, joined_at)
-             VALUES (?, ?, ?, 'member', 1, ?, ?)
+             VALUES (?, ?, ?, ?, 1, ?, ?)
              ON CONFLICT(backing_channel_id) DO UPDATE SET
                logical_id = CASE
                    WHEN logical_channels.role = 'owner' THEN logical_channels.logical_id
@@ -332,7 +334,7 @@ fn upsert_joined_logical_channel(
                END,
                role = CASE
                    WHEN logical_channels.role = 'owner' THEN 'owner'
-                   ELSE 'member'
+                   ELSE excluded.role
                END,
                joined_at = excluded.joined_at",
         )
@@ -343,9 +345,11 @@ fn upsert_joined_logical_channel(
         .map_err(|e: sqlite::Error| e.to_string())?;
     stmt.bind((3, payload.name.as_str()))
         .map_err(|e: sqlite::Error| e.to_string())?;
-    stmt.bind((4, now))
+    stmt.bind((4, role))
         .map_err(|e: sqlite::Error| e.to_string())?;
     stmt.bind((5, now))
+        .map_err(|e: sqlite::Error| e.to_string())?;
+    stmt.bind((6, now))
         .map_err(|e: sqlite::Error| e.to_string())?;
     stmt.next().map_err(|e: sqlite::Error| e.to_string())?;
 
@@ -434,10 +438,26 @@ fn extract_public_username(link: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("https://t.me/")
         .or_else(|| trimmed.strip_prefix("http://t.me/"))?;
-    if rest.is_empty() || rest.starts_with('+') || rest.starts_with("joinchat/") {
+    if rest.is_empty()
+        || rest.starts_with('+')
+        || rest.starts_with("joinchat/")
+        || rest.starts_with("addlist/")
+        || rest.contains('/')
+    {
         return None;
     }
     Some(rest.trim_start_matches('@').to_string())
+}
+
+fn extract_folder_slug(link: &str) -> Option<String> {
+    let trimmed = normalize_telegram_link(link)
+        .trim_end_matches('/')
+        .to_string();
+    let rest = trimmed
+        .strip_prefix("https://t.me/addlist/")
+        .or_else(|| trimmed.strip_prefix("http://t.me/addlist/"))?;
+    let slug = rest.split(['?', '#']).next().unwrap_or("").trim();
+    (!slug.is_empty() && !slug.contains('/')).then(|| slug.to_string())
 }
 
 async fn find_channel_peer(
@@ -677,12 +697,371 @@ pub async fn cmd_export_tera_channel_invite(
     })
 }
 
+fn normalize_telegram_link(link: &str) -> String {
+    let trimmed = link.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("t.me/")
+        .or_else(|| trimmed.strip_prefix("telegram.me/"))
+    {
+        return format!("https://t.me/{rest}");
+    }
+    trimmed.to_string()
+}
+
+fn is_plain_telegram_invite(link: &str) -> bool {
+    let link = normalize_telegram_link(link);
+    extract_private_invite_hash(&link).is_some() || extract_public_username(&link).is_some()
+}
+
+fn display_channel_name(title: &str) -> String {
+    let mut name = title.to_string();
+    for token in [
+        " [TR]", " [tr]", "[TR]", "[tr]", " [TD]", " [td]", "[TD]", "[td]",
+    ] {
+        name = name.replace(token, "");
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        title.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn channel_from_updates(updates: &tl::enums::Updates) -> Result<tl::types::Channel, String> {
+    let chats = match updates {
+        tl::enums::Updates::Updates(updates) => &updates.chats,
+        _ => return Err("Telegram did not return the joined channel.".to_string()),
+    };
+    for chat in chats {
+        if let tl::enums::Chat::Channel(channel) = chat {
+            return Ok(channel.clone());
+        }
+    }
+    Err("That invite did not join a Telegram channel.".to_string())
+}
+
+async fn remember_channel(channel: &tl::types::Channel, state: &TelegramState) -> Peer {
+    let peer = Peer::Channel(grammers_client::types::Channel {
+        raw: channel.clone(),
+    });
+    state
+        .peer_cache
+        .write()
+        .await
+        .insert(channel.id, peer.clone());
+    peer
+}
+
+async fn join_plain_telegram_invite(
+    invite: &str,
+    state: &TelegramState,
+    db_pool: &State<'_, DbConnection>,
+) -> Result<JoinChannelResult, String> {
+    let link = normalize_telegram_link(invite);
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Client not connected".to_string())?;
+
+    let channel = if let Some(hash) = extract_private_invite_hash(&link) {
+        match client
+            .invoke(&tl::functions::messages::ImportChatInvite { hash })
+            .await
+        {
+            Ok(updates) => channel_from_updates(&updates)?,
+            Err(error) => {
+                let message = map_error(error);
+                if message.contains("USER_ALREADY_PARTICIPANT") {
+                    return Err(
+                        "You are already in this Telegram channel. Press Sync to add it here."
+                            .to_string(),
+                    );
+                }
+                return Err(format!("Could not join that Telegram channel: {message}"));
+            }
+        }
+    } else if let Some(username) = extract_public_username(&link) {
+        let resolved = client
+            .invoke(&tl::functions::contacts::ResolveUsername {
+                username,
+                referer: None,
+            })
+            .await
+            .map_err(|error| {
+                format!("Could not find that Telegram channel: {}", map_error(error))
+            })?;
+        let tl::enums::contacts::ResolvedPeer::Peer(resolved) = resolved;
+        let mut found = None;
+        for chat in resolved.chats {
+            if let tl::enums::Chat::Channel(channel) = chat {
+                found = Some(channel);
+                break;
+            }
+        }
+        let channel = found.ok_or_else(|| "That link is not a Telegram channel.".to_string())?;
+        let access_hash = channel
+            .access_hash
+            .ok_or_else(|| "That public channel cannot be joined.".to_string())?;
+        match client
+            .invoke(&tl::functions::channels::JoinChannel {
+                channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                    channel_id: channel.id,
+                    access_hash,
+                }),
+            })
+            .await
+        {
+            Ok(updates) => channel_from_updates(&updates).unwrap_or(channel),
+            Err(error) => {
+                let message = map_error(error);
+                if message.contains("USER_ALREADY_PARTICIPANT") {
+                    channel
+                } else {
+                    return Err(format!("Could not join that Telegram channel: {message}"));
+                }
+            }
+        }
+    } else {
+        return Err("Paste a https://t.me/... invite or a terarelay://join/ link.".to_string());
+    };
+
+    let _peer = remember_channel(&channel, state).await;
+    if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+        &client,
+        state,
+        db_pool.inner(),
+        channel.id,
+    )
+    .await
+    {
+        log::warn!("Shared list import skipped for {}: {error}", channel.id);
+    }
+    let role = if channel.creator { "owner" } else { "member" };
+    let name = display_channel_name(&channel.title);
+    let username = channel.username.clone();
+    let is_public = username.is_some();
+    let (display_order, logical_id) = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        let record = ensure_logical_channel(&conn, channel.id, &name, role)?;
+        let display_order =
+            upsert_folder_metadata(&conn, channel.id, &name, username.as_deref(), is_public)?;
+        (display_order, record.logical_id)
+    };
+
+    let folder = FolderMetadata {
+        id: channel.id,
+        parent_id: None,
+        name,
+        username,
+        is_public,
+        group_id: None,
+        display_order,
+        role: Some(role.to_string()),
+    };
+    Ok(JoinChannelResult {
+        folders: vec![folder.clone()],
+        folder,
+        logical_id,
+        role: role.to_string(),
+        already_joined: false,
+    })
+}
+
+fn broadcast_channel_inputs(
+    peers: &[tl::enums::Peer],
+    chats: &[tl::enums::Chat],
+) -> Vec<(tl::types::Channel, tl::enums::InputPeer)> {
+    let mut by_id = std::collections::HashMap::new();
+    for chat in chats {
+        let tl::enums::Chat::Channel(channel) = chat else {
+            continue;
+        };
+        // Groups can post. A folder invite may only add broadcast channels.
+        if channel.megagroup || !channel.broadcast {
+            continue;
+        }
+        let Some(access_hash) = channel.access_hash else {
+            continue;
+        };
+        by_id.insert(channel.id, (channel.clone(), access_hash));
+    }
+    let mut selected = Vec::new();
+    for peer in peers {
+        let tl::enums::Peer::Channel(peer) = peer else {
+            continue;
+        };
+        let Some((channel, access_hash)) = by_id.get(&peer.channel_id) else {
+            continue;
+        };
+        selected.push((
+            channel.clone(),
+            tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                channel_id: channel.id,
+                access_hash: *access_hash,
+            }),
+        ));
+    }
+    selected
+}
+
+fn store_joined_channels(
+    conn: &sqlite::Connection,
+    channels: &[tl::types::Channel],
+) -> Result<Vec<FolderMetadata>, String> {
+    let mut folders = Vec::new();
+    for channel in channels {
+        let role = if channel.creator { "owner" } else { "member" };
+        let name = display_channel_name(&channel.title);
+        let record = ensure_logical_channel(conn, channel.id, &name, role)?;
+        let display_order = upsert_folder_metadata(
+            conn,
+            channel.id,
+            &name,
+            channel.username.as_deref(),
+            channel.username.is_some(),
+        )?;
+        folders.push(FolderMetadata {
+            id: channel.id,
+            parent_id: None,
+            name,
+            username: channel.username.clone(),
+            is_public: channel.username.is_some(),
+            group_id: None,
+            display_order,
+            role: Some(record.role),
+        });
+    }
+    Ok(folders)
+}
+
+async fn join_channel_folder(
+    slug: &str,
+    state: &TelegramState,
+    db_pool: &State<'_, DbConnection>,
+) -> Result<JoinChannelResult, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Client not connected".to_string())?;
+    let checked = client
+        .invoke(&tl::functions::chatlists::CheckChatlistInvite {
+            slug: slug.to_string(),
+        })
+        .await
+        .map_err(|error| format!("Could not open that channel folder: {}", map_error(error)))?;
+
+    let (channels, already_joined) = match checked {
+        tl::enums::chatlists::ChatlistInvite::Invite(invite) => {
+            let selected = broadcast_channel_inputs(&invite.peers, &invite.chats);
+            if selected.is_empty() {
+                return Err(
+                    "That folder has no Telegram channels. TeraRelay does not join groups from a folder link."
+                        .to_string(),
+                );
+            }
+            let peers = selected.iter().map(|(_, peer)| peer.clone()).collect();
+            client
+                .invoke(&tl::functions::chatlists::JoinChatlistInvite {
+                    slug: slug.to_string(),
+                    peers,
+                })
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Could not join the channels in that folder: {}",
+                        map_error(error)
+                    )
+                })?;
+            (
+                selected.into_iter().map(|(channel, _)| channel).collect(),
+                false,
+            )
+        }
+        tl::enums::chatlists::ChatlistInvite::Already(invite) => {
+            let missing = broadcast_channel_inputs(&invite.missing_peers, &invite.chats);
+            let already = broadcast_channel_inputs(&invite.already_peers, &invite.chats);
+            if missing.is_empty() && already.is_empty() {
+                return Err(
+                    "That folder has no Telegram channels. TeraRelay does not join groups from a folder link."
+                        .to_string(),
+                );
+            }
+            if !missing.is_empty() {
+                let peers = missing.iter().map(|(_, peer)| peer.clone()).collect();
+                client
+                    .invoke(&tl::functions::chatlists::JoinChatlistUpdates {
+                        chatlist: tl::enums::InputChatlist::DialogFilter(
+                            tl::types::InputChatlistDialogFilter {
+                                filter_id: invite.filter_id,
+                            },
+                        ),
+                        peers,
+                    })
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "Could not join the remaining channels in that folder: {}",
+                            map_error(error)
+                        )
+                    })?;
+            }
+            let already_joined = missing.is_empty();
+            let mut channels: Vec<_> = already.into_iter().map(|(channel, _)| channel).collect();
+            channels.extend(missing.into_iter().map(|(channel, _)| channel));
+            (channels, already_joined)
+        }
+    };
+
+    for channel in &channels {
+        let _ = remember_channel(channel, state).await;
+        if let Some(client) = state.client.lock().await.clone() {
+            if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+                &client,
+                state,
+                db_pool.inner(),
+                channel.id,
+            )
+            .await
+            {
+                log::warn!("Shared list import skipped for {}: {error}", channel.id);
+            }
+        }
+    }
+    let folders = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        store_joined_channels(&conn, &channels)?
+    };
+    let folder = folders
+        .first()
+        .cloned()
+        .ok_or_else(|| "No channels were added.".to_string())?;
+    Ok(JoinChannelResult {
+        logical_id: String::new(),
+        role: folder.role.clone().unwrap_or_else(|| "member".to_string()),
+        already_joined,
+        folder,
+        folders,
+    })
+}
+
 #[tauri::command]
 pub async fn cmd_join_tera_channel(
     invite: String,
     state: State<'_, TelegramState>,
     db_pool: State<'_, DbConnection>,
 ) -> Result<JoinChannelResult, String> {
+    if extract_folder_slug(&invite).is_some() {
+        let slug = extract_folder_slug(&invite).unwrap_or_default();
+        return join_channel_folder(&slug, state.inner(), &db_pool).await;
+    }
+    if is_plain_telegram_invite(&invite) {
+        return join_plain_telegram_invite(&invite, state.inner(), &db_pool).await;
+    }
     let payload = decode_invite(&invite)?;
     if payload.role != "member" {
         return Err("Unsupported TeraRelay invite role".to_string());
@@ -696,14 +1075,31 @@ pub async fn cmd_join_tera_channel(
         .ok_or_else(|| "Client not connected".to_string())?;
 
     let (peer, already_joined) = join_backing_channel(&client, &payload, state.inner()).await?;
-    let (username, is_public) = match &peer {
-        Peer::Channel(c) => (c.raw.username.clone(), c.raw.username.is_some()),
+    if let Err(error) = crate::commands::shared_channels::sync_shared_views_for_storage(
+        &client,
+        state.inner(),
+        db_pool.inner(),
+        payload.backing_channel_id,
+    )
+    .await
+    {
+        log::warn!(
+            "Shared list import skipped for {}: {error}",
+            payload.backing_channel_id
+        );
+    }
+    let (username, is_public, role) = match &peer {
+        Peer::Channel(c) => (
+            c.raw.username.clone(),
+            c.raw.username.is_some(),
+            if c.raw.creator { "owner" } else { "member" },
+        ),
         _ => return Err("Invite did not resolve to a Telegram channel".to_string()),
     };
 
     let display_order = {
         let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-        let record = upsert_joined_logical_channel(&conn, &payload)?;
+        let record = upsert_joined_logical_channel(&conn, &payload, role)?;
         if record.logical_id != payload.logical_id {
             return Err("Logical channel identity mismatch".to_string());
         }
@@ -716,19 +1112,21 @@ pub async fn cmd_join_tera_channel(
         )?
     };
 
+    let folder = FolderMetadata {
+        id: payload.backing_channel_id,
+        parent_id: None,
+        name: payload.name,
+        username,
+        is_public,
+        group_id: None,
+        display_order,
+        role: Some(role.to_string()),
+    };
     Ok(JoinChannelResult {
-        folder: FolderMetadata {
-            id: payload.backing_channel_id,
-            parent_id: None,
-            name: payload.name,
-            username,
-            is_public,
-            group_id: None,
-            display_order,
-            role: Some("member".to_string()),
-        },
+        folders: vec![folder.clone()],
+        folder,
         logical_id: payload.logical_id,
-        role: "member".to_string(),
+        role: role.to_string(),
         already_joined,
     })
 }
@@ -818,6 +1216,22 @@ mod tests {
             extract_private_invite_hash("https://t.me/joinchat/abc123").as_deref(),
             Some("abc123")
         );
+    }
+
+    #[test]
+    fn plain_telegram_invites_are_distinct_from_terarelay_links() {
+        assert!(is_plain_telegram_invite("https://t.me/+abc123"));
+        assert!(is_plain_telegram_invite("t.me/mychannel"));
+        assert!(!is_plain_telegram_invite(
+            "https://t.me/addlist/CD-vvdYs4-ZjMjJl"
+        ));
+        assert_eq!(
+            extract_folder_slug("https://t.me/addlist/CD-vvdYs4-ZjMjJl").as_deref(),
+            Some("CD-vvdYs4-ZjMjJl")
+        );
+        assert!(!is_plain_telegram_invite(
+            "terarelay://join/eyJ2IjoxLCJsb2dpY2FsX2lkIjoiY2Q0ZDJlMWViZmMxYjI0ZTAzZWZlM2ZjNDgyNjlmMmYi"
+        ));
     }
 
     #[test]

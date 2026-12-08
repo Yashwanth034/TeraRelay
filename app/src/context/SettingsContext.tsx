@@ -8,6 +8,10 @@ export interface Settings {
     maxConcurrentUploads: number;
     maxConcurrentDownloads: number;
     zipFolders: boolean;
+    /** Local-only movie/TV poster metadata and poster grid. Off by default. */
+    postersEnabled: boolean;
+    /** Remember whether channels open in poster or list view. */
+    posterGridView: boolean;
     language: SupportedLanguage;
 
     // ── Proxy ──────────────────────────────────────────────
@@ -48,6 +52,8 @@ export interface Settings {
     // ── Performance ────────────────────────────────────────
     performanceMode: boolean;        // Disable blur, shadows, and heavy animations
     linuxRenderingFix: boolean;      // WEBKIT_DISABLE_DMABUF_RENDERER=1 (Linux only, restart required)
+    /** Mobile-only subtle sound/haptic feedback. Never shown in desktop settings. */
+    mobileFeedbackEnabled: boolean;
 
     // ── Transcode cache ─────────────────────────────────────
     transcodeCacheMaxGb: number;     // 1–50 GB, default 5
@@ -59,6 +65,8 @@ const defaultSettings: Settings = {
     maxConcurrentUploads: 1,
     maxConcurrentDownloads: 1,
     zipFolders: true,
+    postersEnabled: false,
+    posterGridView: false,
     language: 'en',
 
     // Proxy — off by default
@@ -96,6 +104,7 @@ const defaultSettings: Settings = {
 
     performanceMode: false,
     linuxRenderingFix: true,
+    mobileFeedbackEnabled: false,
 
     transcodeCacheMaxGb: 5,
 };

@@ -46,6 +46,14 @@ function parseFolderTimelineDate(value?: string): number | null {
     return Number.isNaN(timestamp) ? null : timestamp;
 }
 
+function parseDirectoryTimelineDate(value: number | undefined): { timestamp: number; dateValue: string } | null {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const date = new Date(value);
+    const timestamp = date.getTime();
+    if (!Number.isFinite(timestamp)) return null;
+    return { timestamp, dateValue: date.toISOString() };
+}
+
 function validRelativeFolderPath(value: unknown): value is string {
     if (typeof value !== 'string' || value.length === 0 || value.length > 4096
         || value.startsWith('/') || value.includes('\\')) return false;
@@ -78,16 +86,13 @@ export function buildChannelFolderTree(
             const key = part.toLocaleLowerCase();
             node = parent.get(key);
             if (!node) {
+                const timelineDate = parseDirectoryTimelineDate(directoryCreatedAtByPath[prefix]);
                 node = {
                     name: part,
                     path: prefix,
                     directory_id: directoryIdsByPath[prefix],
-                    timeline_timestamp: Number.isFinite(directoryCreatedAtByPath[prefix])
-                        ? directoryCreatedAtByPath[prefix]
-                        : undefined,
-                    timeline_date_value: Number.isFinite(directoryCreatedAtByPath[prefix])
-                        ? new Date(directoryCreatedAtByPath[prefix]).toISOString()
-                        : undefined,
+                    timeline_timestamp: timelineDate?.timestamp,
+                    timeline_date_value: timelineDate?.dateValue,
                     folders: [],
                     files: [],
                     file_count: 0,

@@ -195,10 +195,10 @@ fn detect_windows_players() -> Vec<PlayerLaunchTarget> {
         .into_iter()
         .collect();
 
-    if let Some(player) = detect_windows_player("vlc", "VLC", &vlc_locations) {
+    if let Some(player) = detect_windows_player("mpv", "MPV", &mpv_locations) {
         players.push(player);
     }
-    if let Some(player) = detect_windows_player("mpv", "MPV", &mpv_locations) {
+    if let Some(player) = detect_windows_player("vlc", "VLC", &vlc_locations) {
         players.push(player);
     }
     players
@@ -234,8 +234,8 @@ fn detect_macos_player(
 #[cfg(target_os = "macos")]
 fn detect_macos_players() -> Vec<PlayerLaunchTarget> {
     [
-        detect_macos_player("vlc", "VLC", "VLC.app", "VLC"),
         detect_macos_player("mpv", "MPV", "mpv.app", "mpv"),
+        detect_macos_player("vlc", "VLC", "VLC.app", "VLC"),
     ]
     .into_iter()
     .flatten()
@@ -246,8 +246,8 @@ fn detect_installed_players() -> Vec<PlayerLaunchTarget> {
     #[cfg(target_os = "linux")]
     {
         return [
-            detect_linux_player("vlc", "VLC"),
             detect_linux_player("mpv", "MPV"),
+            detect_linux_player("vlc", "VLC"),
         ]
         .into_iter()
         .flatten()
@@ -268,6 +268,14 @@ fn detect_installed_players() -> Vec<PlayerLaunchTarget> {
     Vec::new()
 }
 
+fn validate_external_folder_id(folder_id: Option<i64>) -> Result<(), String> {
+    if folder_id == Some(0) {
+        Err("Invalid channel ID.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 fn build_authenticated_stream_url(
     port: u16,
     token: &str,
@@ -278,7 +286,9 @@ fn build_authenticated_stream_url(
         .map(|id| id.to_string())
         .unwrap_or_else(|| "home".to_string());
     let encoded_token = urlencoding::encode(token);
-    format!("http://127.0.0.1:{port}/stream/{folder}/{message_id}?token={encoded_token}")
+    format!(
+        "http://127.0.0.1:{port}/stream/{folder}/{message_id}?token={encoded_token}&native=true"
+    )
 }
 
 #[tauri::command]
@@ -294,6 +304,116 @@ pub fn cmd_list_external_video_players() -> Vec<ExternalVideoPlayer> {
             .into_iter()
             .map(|target| target.player)
             .collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct OpenWithVideoApp {
+    pub id: String,
+    pub name: String,
+}
+
+#[cfg(target_os = "linux")]
+const VIDEO_CONTENT_TYPES: &[&str] = &[
+    "video/mp4",
+    "video/x-matroska",
+    "video/webm",
+    "video/x-msvideo",
+    "video/mpeg",
+    "video/quicktime",
+    "video/mp2t",
+    "video/ogg",
+    "application/ogg",
+];
+
+#[cfg(target_os = "linux")]
+fn is_primary_video_player_app(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("mpv") || id.contains("vlc")
+}
+
+#[cfg(target_os = "linux")]
+fn detect_open_with_video_apps() -> Vec<OpenWithVideoApp> {
+    use gio::prelude::*;
+    use std::collections::BTreeMap;
+
+    let mut apps = BTreeMap::<String, String>::new();
+    for content_type in VIDEO_CONTENT_TYPES {
+        for app in gio::AppInfo::all_for_type(content_type) {
+            if !app.should_show() || !app.supports_uris() {
+                continue;
+            }
+            let Some(id) = app.id() else {
+                continue;
+            };
+            let id = id.to_string();
+            if is_primary_video_player_app(&id) {
+                continue;
+            }
+            apps.entry(id).or_insert_with(|| app.name().to_string());
+        }
+    }
+
+    let mut apps: Vec<OpenWithVideoApp> = apps
+        .into_iter()
+        .map(|(id, name)| OpenWithVideoApp { id, name })
+        .collect();
+    apps.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    apps
+}
+
+#[tauri::command]
+pub fn cmd_list_open_with_video_apps() -> Vec<OpenWithVideoApp> {
+    #[cfg(target_os = "linux")]
+    {
+        return detect_open_with_video_apps();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+#[tauri::command]
+pub fn cmd_open_video_with_app(
+    app_id: String,
+    message_id: i32,
+    folder_id: Option<i64>,
+    stream: State<'_, StreamConfig>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::*;
+
+        if message_id <= 0 {
+            return Err("Invalid video message ID.".to_string());
+        }
+        validate_external_folder_id(folder_id)?;
+
+        let app = detect_open_with_video_apps()
+            .into_iter()
+            .find(|candidate| candidate.id == app_id)
+            .ok_or_else(|| "That video player is no longer available.".to_string())?;
+        let launcher = VIDEO_CONTENT_TYPES
+            .iter()
+            .flat_map(|content_type| gio::AppInfo::all_for_type(content_type))
+            .find(|candidate| candidate.id().as_deref() == Some(app.id.as_str()))
+            .ok_or_else(|| "That video player is no longer available.".to_string())?;
+
+        let url = build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id);
+        launcher
+            .launch_uris(&[url.as_str()], None::<&gio::AppLaunchContext>)
+            .map_err(|error| format!("Could not open video in {}: {error}", app.name))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app_id, message_id, folder_id, stream);
+        Err("Choosing another video player is currently supported on Linux desktop.".to_string())
     }
 }
 
@@ -315,9 +435,7 @@ pub fn cmd_open_video_in_external_player(
         if message_id <= 0 {
             return Err("Invalid video message ID.".to_string());
         }
-        if folder_id.is_some_and(|id| id <= 0) {
-            return Err("Invalid channel ID.".to_string());
-        }
+        validate_external_folder_id(folder_id)?;
 
         let target = detect_installed_players()
             .into_iter()
@@ -338,11 +456,31 @@ pub fn cmd_open_video_in_external_player(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn primary_players_are_not_repeated_in_open_with_list() {
+        assert!(is_primary_video_player_app("mpv.desktop"));
+        assert!(is_primary_video_player_app("org.videolan.VLC.desktop"));
+        assert!(!is_primary_video_player_app(
+            "io.github.celluloid_player.Celluloid.desktop"
+        ));
+    }
+
+    #[test]
+    fn shared_channel_aliases_may_be_negative_but_zero_is_invalid() {
+        assert!(validate_external_folder_id(Some(-4_382_729_204_058_477)).is_ok());
+        assert!(validate_external_folder_id(None).is_ok());
+        assert_eq!(
+            validate_external_folder_id(Some(0)),
+            Err("Invalid channel ID.".to_string())
+        );
+    }
+
     #[test]
     fn stream_url_uses_ipv4_loopback_auth_and_home_folder() {
         assert_eq!(
             build_authenticated_stream_url(1455, "abc123", None, 42),
-            "http://127.0.0.1:1455/stream/home/42?token=abc123"
+            "http://127.0.0.1:1455/stream/home/42?token=abc123&native=true"
         );
     }
 
@@ -350,7 +488,7 @@ mod tests {
     fn stream_url_uses_channel_id_and_encodes_token() {
         assert_eq!(
             build_authenticated_stream_url(18765, "a b&c", Some(9001), 77),
-            "http://127.0.0.1:18765/stream/9001/77?token=a%20b%26c"
+            "http://127.0.0.1:18765/stream/9001/77?token=a%20b%26c&native=true"
         );
     }
 

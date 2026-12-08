@@ -20,8 +20,13 @@ function visit(node){
  const pending=queryClient.fetchQuery({queryKey:['file-thumbnail',null,2],queryFn:({signal})=>new Promise(done=>{resolve=done;signal.addEventListener('abort',()=>{cancelled=true})})});
  pending.catch(()=>{});
  let auth;
+ let sessionReset=false;
  const js=ts.transpileModule('const logout='+handlerExpression+';logout;', {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- const logout=vm.runInNewContext(js,{queryClient,setAuthStatus:value=>{assert.equal(queryClient.getQueryCache().getAll().length,0);auth=value}});
+ const logout=vm.runInNewContext(js,{
+  queryClient,
+  resetSessionSyncState(){assert.equal(sessionReset,false);assert.notEqual(queryClient.getQueryCache().getAll().length,0);sessionReset=true},
+  setAuthStatus(value){assert.equal(sessionReset,true);assert.equal(queryClient.getQueryCache().getAll().length,0);auth=value}
+ });
  logout();assert.equal(auth,'unauthenticated');assert.equal(cancelled,true);
  assert.equal(queryClient.getQueryData(key),undefined);
  resolve('account-A-late-artwork');await new Promise(done=>setImmediate(done));

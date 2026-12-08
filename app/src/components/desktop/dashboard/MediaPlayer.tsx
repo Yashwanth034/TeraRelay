@@ -3,8 +3,7 @@ import { X, ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TelegramFile } from '../../../types';
-import { isVideoFile, isAudioFile } from '../../../utils';
-import { AdaptiveMediaPlayer } from './AdaptiveMediaPlayer';
+import { isAudioFile } from '../../../utils';
 
 interface StreamInfo {
     token: string;
@@ -16,17 +15,12 @@ interface MediaPlayerProps {
     onClose: () => void;
     onNext?: () => void;
     onPrev?: () => void;
-    onDownload?: () => void;
     currentIndex?: number;
     totalItems?: number;
     activeFolderId: number | null;
 }
 
-function shouldPreferFmp4Remux(name: string): boolean {
-    return !/\.(mp4|m4v)$/i.test(name);
-}
-
-export function MediaPlayer({ file, onClose, onNext, onPrev, onDownload, currentIndex, totalItems, activeFolderId }: MediaPlayerProps) {
+export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, totalItems, activeFolderId }: MediaPlayerProps) {
     const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
@@ -75,11 +69,9 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, onDownload, current
         ? `${streamInfo.base_url}/stream/${folderIdParam}/${file.id}?token=${streamInfo.token}`
         : null;
 
-    const isVideo = isVideoFile(file.name);
     const isAudio = isAudioFile(file.name);
 
     useEffect(() => {
-        if (isVideo) return;
         const handleKeyDown = (e: KeyboardEvent) => {
             const target = e.target as HTMLElement;
             if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
@@ -112,43 +104,24 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, onDownload, current
 
             if (key === 'm') {
                 e.preventDefault();
-                const video = document.querySelector('video');
-                if (video) {
-                    video.muted = !video.muted;
-                }
+                const audio = document.querySelector('audio');
+                if (audio) audio.muted = !audio.muted;
             }
 
             if (e.key === ' ') {
                 e.preventDefault();
-                const video = document.querySelector('video');
-                if (video) {
-                    video.paused ? video.play().catch(() => {}) : video.pause();
+                const audio = document.querySelector('audio');
+                if (audio) {
+                    audio.paused ? audio.play().catch(() => {}) : audio.pause();
                 }
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [onClose, onNext, onPrev, toggleFullscreen, isVideo]);
+    }, [onClose, onNext, onPrev, toggleFullscreen]);
 
-    // Let the decoder use HTTP ranges first. The adaptive player can convert
-    // unsupported video or audio when the original decoder cannot play it.
-    if (isVideo && streamUrl) {
-        return (
-            <AdaptiveMediaPlayer
-                file={file}
-                streamUrl={streamUrl}
-                activeFolderId={activeFolderId}
-                onClose={onClose}
-                onNext={onNext}
-                onPrev={onPrev}
-                onDownload={onDownload}
-                currentIndex={currentIndex}
-                totalItems={totalItems}
-                preferRemux={shouldPreferFmp4Remux(file.name)}
-            />
-        );
-    }
+    if (!isAudio) return null;
 
     return (
         <div className={`fixed inset-0 z-[200] bg-black/90 animate-in fade-in duration-200 ${isFullscreen ? 'p-0' : 'flex items-center justify-center p-4 backdrop-blur-md'}`} onClick={onClose}>
@@ -191,14 +164,6 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, onDownload, current
                             <div className="w-10 h-10 border-4 border-telegram-primary border-t-transparent rounded-full animate-spin"></div>
                             <p>Preparing stream...</p>
                         </div>
-                    ) : isVideo ? (
-                        <video
-                            src={streamUrl}
-                            controls
-                            controlsList="nodownload"
-                            autoPlay
-                            className="w-full h-full object-contain"
-                        />
                     ) : isAudio ? (
                         <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-telegram-primary/20 to-black">
                             <div className="w-32 h-32 rounded-full bg-telegram-surface flex items-center justify-center mb-8 shadow-xl animate-pulse-slow">

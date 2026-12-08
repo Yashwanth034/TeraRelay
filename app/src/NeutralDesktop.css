@@ -163,10 +163,19 @@
 }
 .tr-settings-tab--active::after { display: none; }
 .tr-setting-section-title { font-size: 11px; font-weight: 600; letter-spacing: .06em; }
-.tr-modal-input:focus, .glass-input:focus,
-.tr-topbar__search input:focus, .tr-channel-search input:focus {
+.tr-modal-input:focus, .glass-input:focus {
   border-color: var(--tr-border-strong);
   box-shadow: 0 0 0 2px var(--tr-focus-ring);
+}
+
+.tr-topbar__search input:focus,
+.tr-topbar__search input:focus-visible,
+.tr-channel-search input:focus,
+.tr-channel-search input:focus-visible {
+  outline: none;
+  border-color: var(--tr-border-soft);
+  background: var(--tr-control);
+  box-shadow: none;
 }
 .terarelay-shell :focus-visible,
 .tr-modal :focus-visible,
@@ -222,13 +231,32 @@
 }
 .terarelay-auth-story::before { display: none; }
 
+/* Chromium/WebView ignores ::-webkit-scrollbar-* whenever the computed
+   scrollbar-width is non-auto. Normalize the scrollers that opted into the
+   standard properties so the single compact WebKit token stays authoritative.
+   Mobile hide rules (scrollbar-width:none) are intentionally not included. */
+@supports selector(::-webkit-scrollbar) {
+  .tr-native-scroll {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+  .tr-file-explorer.tr-native-scroll,
+  .tr-transfer-list,
+  .tr-upload-transfer-list,
+  .tr-folder-contents-scroll,
+  .tr-folder-panel__list,
+  .tr-mobile-drawer__nav {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+}
+
 /* Native scrollbars remain draggable and keyboard scrolling stays platform-native.
    Masks are enabled only on the small sidebar; large virtual lists keep zero mask cost. */
-.tr-native-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--tr-border-strong) transparent;
+.tr-native-scroll::-webkit-scrollbar {
+  width: var(--tr-scrollbar-size);
+  height: var(--tr-scrollbar-size);
 }
-.tr-native-scroll::-webkit-scrollbar { width: 7px; height: 7px; }
 .tr-native-scroll::-webkit-scrollbar-thumb {
   background: var(--tr-border-strong);
   border: 2px solid transparent;

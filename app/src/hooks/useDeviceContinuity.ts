@@ -123,6 +123,9 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
     void recoverNativeDrive();
     const timer = window.setInterval(() => {
+      // A hidden window does not need a mount probe. The next visible tick
+      // or focus event resumes recovery without waking native IPC in between.
+      if (document.hidden) return;
       // Do not race another mount/status command while native is still busy.
       // After four 5-second ticks, surface the stall independently of cloud
       // metadata sync; a late valid response may still safely clear it.
@@ -135,11 +138,16 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
       void recoverNativeDrive();
     }, 5_000);
     const onFocus = () => { void recoverNativeDrive(); };
+    const onVisible = () => {
+      if (!document.hidden) void recoverNativeDrive();
+    };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       disposed = true;
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [authenticated, isMobile]);
 
@@ -159,6 +167,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
     let disposed = false;
     let syncTimer: number | undefined;
+    let removePeriodicVisible = () => {};
     let periodicSyncInFlight = false;
 
     const runInitialContinuity = async () => {
@@ -319,15 +328,34 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
       }
     };
 
+    let degradedRetryTimer: number | undefined;
     void runInitialContinuity().finally(() => {
       if (disposed) return;
+      const onVisible = () => {
+        if (!document.hidden) void runPeriodicSync();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      removePeriodicVisible = () => document.removeEventListener('visibilitychange', onVisible);
+      if (isMobile) {
+        degradedRetryTimer = window.setTimeout(() => {
+          if (!disposed && !document.hidden) {
+            setState(current => {
+              if (current.phase === 'degraded') void runPeriodicSync();
+              return current;
+            });
+          }
+        }, 20_000);
+      }
       syncTimer = window.setInterval(() => {
+        if (document.hidden) return;
         void runPeriodicSync();
-      }, 15_000);
+      }, isMobile ? 300_000 : 15_000);
     });
 
     return () => {
       disposed = true;
+      removePeriodicVisible();
+      if (degradedRetryTimer !== undefined) window.clearTimeout(degradedRetryTimer);
       if (syncTimer !== undefined) window.clearInterval(syncTimer);
       // Do not unmount here. Effect/WebView teardown is not equivalent to
       // signing out; the native application owns Drive lifetime. The resolved

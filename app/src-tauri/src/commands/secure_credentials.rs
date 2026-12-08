@@ -33,6 +33,18 @@ fn legacy_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join(LEGACY_CONFIG_NAME))
 }
 
+fn parse_legacy_api_id(value: &serde_json::Value) -> Option<i32> {
+    value
+        .get("api_id")
+        .and_then(|value| {
+            value
+                .as_str()
+                .and_then(|value| value.parse::<i32>().ok())
+                .or_else(|| value.as_i64().and_then(|value| i32::try_from(value).ok()))
+        })
+        .filter(|api_id| *api_id > 0)
+}
+
 fn parse_legacy_credentials(
     app: &tauri::AppHandle,
 ) -> Result<Option<StoredTelegramApiCredentials>, String> {
@@ -44,16 +56,7 @@ fn parse_legacy_credentials(
     };
     let value: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid TeraRelay settings file: {e}"))?;
-    let api_id = value
-        .get("api_id")
-        .and_then(|v| v.as_str())
-        .and_then(|v| v.parse::<i32>().ok())
-        .or_else(|| {
-            value
-                .get("api_id")
-                .and_then(|v| v.as_i64())
-                .map(|v| v as i32)
-        });
+    let api_id = parse_legacy_api_id(&value);
     let api_hash = value
         .get("api_hash")
         .and_then(|v| v.as_str())
@@ -373,4 +376,45 @@ pub fn cmd_secure_credential_status(
 #[tauri::command]
 pub fn cmd_delete_saved_api_credentials(app_handle: tauri::AppHandle) -> Result<(), String> {
     delete_api_credentials(&app_handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_legacy_api_id;
+    use serde_json::json;
+
+    #[test]
+    fn parses_positive_legacy_api_ids_from_strings_and_numbers() {
+        assert_eq!(
+            parse_legacy_api_id(&json!({ "api_id": "12345" })),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_legacy_api_id(&json!({ "api_id": 12345 })),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_legacy_api_id(&json!({ "api_id": i32::MAX })),
+            Some(i32::MAX)
+        );
+    }
+
+    #[test]
+    fn rejects_nonpositive_and_out_of_range_legacy_api_ids() {
+        for value in [
+            json!({ "api_id": 0 }),
+            json!({ "api_id": -1 }),
+            json!({ "api_id": i64::from(i32::MAX) + 1 }),
+            json!({ "api_id": i64::from(i32::MIN) - 1 }),
+            json!({ "api_id": "2147483648" }),
+            json!({ "api_id": "not-a-number" }),
+            json!({ "api_id": u64::MAX }),
+        ] {
+            assert_eq!(
+                parse_legacy_api_id(&value),
+                None,
+                "unexpected API ID: {value}"
+            );
+        }
+    }
 }

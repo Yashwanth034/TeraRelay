@@ -382,6 +382,20 @@ pub fn init_drive_schema(conn: &sqlite::Connection) -> Result<(), String> {
         INSERT OR IGNORE INTO drive_state(singleton, revision, dirty)
             VALUES (1, 0, 0);
 
+        CREATE TABLE IF NOT EXISTS drive_manifest_cleanup_queue (
+            message_id INTEGER PRIMARY KEY CHECK(message_id > 0),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at INTEGER NOT NULL DEFAULT 0,
+            queued_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS drive_manifest_maintenance (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            bounded_history_sweep_complete INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO drive_manifest_maintenance(singleton)
+            VALUES (1);
+
         CREATE TABLE IF NOT EXISTS drive_provider_local_state (
             provider TEXT PRIMARY KEY,
             schema_version INTEGER NOT NULL,
@@ -712,6 +726,39 @@ fn state_row(conn: &sqlite::Connection) -> Result<(i64, bool), String> {
     let revision = stmt.read::<i64, _>(0).map_err(|e| e.to_string())?;
     let dirty = stmt.read::<i64, _>(1).map_err(|e| e.to_string())? != 0;
     Ok((revision, dirty))
+}
+
+fn drive_manifest_history_sweep_complete(conn: &sqlite::Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT bounded_history_sweep_complete
+             FROM drive_manifest_maintenance WHERE singleton = 1",
+        )
+        .map_err(|e: sqlite::Error| e.to_string())?;
+    if stmt.next().map_err(|e: sqlite::Error| e.to_string())? != sqlite::State::Row {
+        return Err("Drive manifest maintenance state is missing".to_string());
+    }
+    Ok(stmt.read::<i64, _>(0).map_err(|e| e.to_string())? != 0)
+}
+
+fn mark_drive_manifest_history_sweep_complete(conn: &sqlite::Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE drive_manifest_maintenance
+         SET bounded_history_sweep_complete = 1
+         WHERE singleton = 1",
+    )
+    .map_err(|e: sqlite::Error| e.to_string())
+}
+
+fn complete_drive_manifest_history_sweep_if_needed(
+    db_pool: &DbConnection,
+    required: bool,
+) -> Result<(), String> {
+    if !required {
+        return Ok(());
+    }
+    let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+    mark_drive_manifest_history_sweep_complete(&conn)
 }
 
 pub fn mark_drive_dirty(conn: &sqlite::Connection) -> Result<i64, String> {
@@ -2502,7 +2549,7 @@ pub struct DriveChannelFilePaths {
     pub file_paths: HashMap<String, String>,
 }
 
-fn drive_channel_file_paths(
+pub(crate) fn drive_channel_file_paths(
     conn: &sqlite::Connection,
     logical_channel_id: &str,
 ) -> Result<DriveChannelFilePaths, String> {
@@ -7321,6 +7368,225 @@ fn same_drive_master_key(
     }
 }
 
+#[derive(Clone)]
+enum MergeNamespaceRecord {
+    Directory(DriveDirectoryRecord),
+    Entry(DriveEntryRecord),
+    V2Entry(DriveEntryV2Record),
+}
+
+impl MergeNamespaceRecord {
+    fn parent_id(&self) -> Option<&str> {
+        match self {
+            Self::Directory(record) => record.parent_id.as_deref(),
+            Self::Entry(record) => record.directory_id.as_deref(),
+            Self::V2Entry(record) => record.directory_id.as_deref(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Directory(record) => &record.name,
+            Self::Entry(record) => &record.display_name,
+            Self::V2Entry(record) => &record.display_name,
+        }
+    }
+
+    fn updated_at(&self) -> i64 {
+        match self {
+            Self::Directory(record) => record.updated_at,
+            Self::Entry(record) => record.updated_at,
+            Self::V2Entry(record) => record.updated_at,
+        }
+    }
+
+    /// Deterministic tie-break that does not depend on merge operand order.
+    fn stability_key(&self) -> Vec<u8> {
+        match self {
+            Self::Directory(record) => serde_json::to_vec(&("directory", record)),
+            Self::Entry(record) => serde_json::to_vec(&("entry", record)),
+            Self::V2Entry(record) => serde_json::to_vec(&("v2-entry", record)),
+        }
+        .unwrap_or_default()
+    }
+
+    fn tombstoned(mut self, trashed_at: i64) -> Self {
+        match &mut self {
+            Self::Directory(record) => record.trashed_at = Some(trashed_at),
+            Self::Entry(record) => record.trashed_at = Some(trashed_at),
+            Self::V2Entry(record) => record.trashed_at = Some(trashed_at),
+        }
+        self
+    }
+}
+
+/// Two offline devices can independently create different records with the
+/// same visible name in one folder. Each source manifest is individually valid,
+/// but a naive union fails namespace validation and blocks every later sync.
+/// Keep the newest active record and tombstone the other deterministic IDs so
+/// all devices converge instead of hiding the whole Drive tree.
+fn resolve_merged_name_collisions(
+    directories: &mut BTreeMap<String, DriveDirectoryRecord>,
+    entries: &mut BTreeMap<String, DriveEntryRecord>,
+    v2_entries: &mut BTreeMap<String, DriveEntryV2Record>,
+) {
+    let mut groups: BTreeMap<(Option<String>, String), Vec<MergeNamespaceRecord>> = BTreeMap::new();
+    let mut add = |record: MergeNamespaceRecord| {
+        if matches!(
+            &record,
+            MergeNamespaceRecord::Directory(record) if record.trashed_at.is_some()
+        ) || matches!(
+            &record,
+            MergeNamespaceRecord::Entry(record) if record.trashed_at.is_some()
+        ) || matches!(
+            &record,
+            MergeNamespaceRecord::V2Entry(record) if record.trashed_at.is_some()
+        ) {
+            return;
+        }
+        groups
+            .entry((
+                record.parent_id().map(str::to_owned),
+                portable_name_key(record.name()),
+            ))
+            .or_default()
+            .push(record);
+    };
+    for record in directories.values().cloned() {
+        add(MergeNamespaceRecord::Directory(record));
+    }
+    for record in entries.values().cloned() {
+        add(MergeNamespaceRecord::Entry(record));
+    }
+    for record in v2_entries.values().cloned() {
+        add(MergeNamespaceRecord::V2Entry(record));
+    }
+
+    let mut losers = Vec::new();
+    for group in groups.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let winner_index = group
+            .iter()
+            .enumerate()
+            .max_by(|(_, left), (_, right)| {
+                left.updated_at()
+                    .cmp(&right.updated_at())
+                    .then_with(|| left.stability_key().cmp(&right.stability_key()))
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let winner_updated_at = group[winner_index].updated_at();
+        for (index, record) in group.into_iter().enumerate() {
+            if index == winner_index {
+                continue;
+            }
+            let trashed_at = record.updated_at().max(winner_updated_at).max(1);
+            losers.push(record.tombstoned(trashed_at));
+        }
+    }
+
+    for loser in losers {
+        match loser {
+            MergeNamespaceRecord::Directory(record) => {
+                if let Some(existing) = directories.get_mut(&record.id) {
+                    *existing = record;
+                }
+            }
+            MergeNamespaceRecord::Entry(record) => {
+                if let Some(existing) = entries.get_mut(&record.entry_id) {
+                    *existing = record;
+                }
+            }
+            MergeNamespaceRecord::V2Entry(record) => {
+                if let Some(existing) = v2_entries.get_mut(&record.entry_id) {
+                    *existing = record;
+                }
+            }
+        }
+    }
+}
+
+/// Offline devices can each publish a different active storage generation.
+/// Validation permits only one active channel, so a union must deterministically
+/// retire the older generations instead of refusing every later sync.
+fn resolve_storage_channel_conflicts(channels: &mut BTreeMap<i64, DriveStorageManifestRecord>) {
+    // Two devices can independently allocate the same generation number to
+    // different backing channels. Keep the newest winner on the original
+    // generation and move deterministic losers to fresh unique generations.
+    let mut by_generation: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for channel in channels.values() {
+        by_generation
+            .entry(channel.generation)
+            .or_default()
+            .push(channel.backing_channel_id);
+    }
+    let mut next_generation = channels
+        .values()
+        .map(|channel| channel.generation)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    for ids in by_generation.into_values() {
+        if ids.len() < 2 {
+            continue;
+        }
+        let winner_id = ids
+            .iter()
+            .filter_map(|id| channels.get(id))
+            .max_by(|left, right| {
+                left.updated_at.cmp(&right.updated_at).then_with(|| {
+                    serde_json::to_vec(left)
+                        .unwrap_or_default()
+                        .cmp(&serde_json::to_vec(right).unwrap_or_default())
+                })
+            })
+            .map(|channel| channel.backing_channel_id)
+            .unwrap();
+        for id in ids {
+            if id == winner_id {
+                continue;
+            }
+            if let Some(channel) = channels.get_mut(&id) {
+                channel.generation = next_generation;
+                next_generation = next_generation.saturating_add(1);
+                if channel.state == "active" {
+                    channel.state = "retired".into();
+                    channel.retirement_reason =
+                        Some("Superseded during offline metadata merge".into());
+                }
+            }
+        }
+    }
+
+    let active: Vec<_> = channels
+        .values()
+        .filter(|channel| channel.state == "active")
+        .collect();
+    if active.len() < 2 {
+        return;
+    }
+    let winner_id = active
+        .iter()
+        .max_by(|left, right| {
+            left.updated_at.cmp(&right.updated_at).then_with(|| {
+                serde_json::to_vec(left)
+                    .unwrap_or_default()
+                    .cmp(&serde_json::to_vec(right).unwrap_or_default())
+            })
+        })
+        .map(|channel| channel.backing_channel_id)
+        .unwrap();
+    for (id, channel) in channels.iter_mut() {
+        if *id == winner_id || channel.state != "active" {
+            continue;
+        }
+        channel.state = "retired".into();
+        channel.retirement_reason = Some("Superseded during offline metadata merge".into());
+    }
+}
+
 fn merge_drive_manifests(
     left: &DriveManifestV1,
     right: &DriveManifestV1,
@@ -7394,17 +7660,37 @@ fn merge_drive_manifests(
         .chain(right.shared_channels.iter().cloned())
     {
         let id = channel.channel_id;
-        match shared_channels.remove(&id) {
-            Some(current) => {
-                shared_channels.insert(
-                    id,
-                    crate::commands::shared_channels::choose_newer(current, channel)?,
+        if let Some(current) = shared_channels.remove(&id) {
+            shared_channels.insert(
+                id,
+                crate::commands::shared_channels::choose_newer(current, channel)?,
+            );
+            continue;
+        }
+        if let Some(existing_id) = shared_channels
+            .values()
+            .find(|existing| existing.logical_id == channel.logical_id)
+            .map(|existing| existing.channel_id)
+        {
+            let existing = shared_channels.remove(&existing_id).unwrap();
+            if existing.storage_channel_id != channel.storage_channel_id {
+                return Err(
+                    "Conflicting shared-channel identity. Neither record was changed.".into(),
                 );
             }
-            None => {
-                shared_channels.insert(id, channel);
-            }
+            let keep_candidate = if channel.updated_at != existing.updated_at {
+                channel.updated_at > existing.updated_at
+            } else if channel.deleted_at.is_some() != existing.deleted_at.is_some() {
+                channel.deleted_at.is_some()
+            } else {
+                serde_json::to_vec(&channel).unwrap_or_default()
+                    >= serde_json::to_vec(&existing).unwrap_or_default()
+            };
+            let winner = if keep_candidate { channel } else { existing };
+            shared_channels.insert(winner.channel_id, winner);
+            continue;
         }
+        shared_channels.insert(id, channel);
     }
 
     let mut objects: BTreeMap<String, DriveObjectRecord> = BTreeMap::new();
@@ -7501,6 +7787,9 @@ fn merge_drive_manifests(
             v2_entries.remove(&id);
         }
     }
+
+    resolve_merged_name_collisions(&mut directories, &mut entries, &mut v2_entries);
+    resolve_storage_channel_conflicts(&mut storage_channels);
 
     let crypto = match (left.crypto.clone(), right.crypto.clone()) {
         (None, None) => None,
@@ -7948,7 +8237,7 @@ pub fn is_drive_manifest_document(file_name: &str, caption: &str) -> bool {
 async fn download_remote_manifest(
     client: &Client,
     media: &Media,
-) -> Result<DriveManifestV1, String> {
+) -> Result<(DriveManifestV1, u64), String> {
     let mut data = Vec::new();
     let mut download = client.iter_download(media).chunk_size(64 * 1024);
     loop {
@@ -7967,10 +8256,11 @@ async fn download_remote_manifest(
             }
         }
     }
+    let byte_len = data.len() as u64;
     let manifest: DriveManifestV1 = serde_json::from_slice(&data)
         .map_err(|error| format!("Invalid TeraRelay Drive metadata: {error}"))?;
     validate_manifest(&manifest)?;
-    Ok(manifest)
+    Ok((manifest, byte_len))
 }
 
 fn remote_drive_scan_end(first_valid_position: usize) -> usize {
@@ -7985,32 +8275,58 @@ fn remote_drive_scan_end(first_valid_position: usize) -> usize {
 async fn find_remote_manifests(
     client: &Client,
     peer: &Peer,
+    bounded_history_sweep: bool,
 ) -> Result<Vec<(i32, DriveManifestV1)>, String> {
-    // The metadata index can be older than 200 Saved Messages on a fresh
-    // laptop. Keep the previous 200-message fast path, but search deeper if it
-    // finds no valid index. A bounded failure is safer than publishing an
-    // empty replacement Drive over an existing, undiscovered cloud index.
     const RECENT_WINDOW: usize = 200;
     const MAX_RECOVERY_HISTORY: usize = 100_000;
+    const MAX_REMOTE_MANIFESTS: usize = 1_024;
+    const MAX_REMOTE_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
+
     let mut found = Vec::new();
+    let mut total_manifest_bytes = 0u64;
     let mut messages = client.iter_messages(peer).limit(MAX_RECOVERY_HISTORY + 1);
     let mut scanned = 0usize;
-    let mut oldest_needed = RECENT_WINDOW;
+    let mut oldest_needed = if bounded_history_sweep {
+        MAX_RECOVERY_HISTORY
+    } else {
+        RECENT_WINDOW
+    };
+
     while let Some(message) = messages.next().await.map_err(|e| e.to_string())? {
         scanned += 1;
         if scanned > MAX_RECOVERY_HISTORY {
-            return Err(format!(
-                "Drive cloud index was not safely located in the newest {MAX_RECOVERY_HISTORY} Saved Messages. Local Drive data is unchanged; recovery requires a deeper history search."
-            ));
+            if found.is_empty() {
+                return Err(format!(
+                    "Drive cloud index was not safely located in the newest {MAX_RECOVERY_HISTORY} Saved Messages. Local Drive data is unchanged; recovery requires a deeper history search."
+                ));
+            }
+            log::warn!(
+                "Drive metadata history sweep reached its {MAX_RECOVERY_HISTORY}-message safety bound; older messages were left untouched"
+            );
+            break;
         }
+
         if let Some(Media::Document(document)) = message.media() {
             if is_drive_manifest_document(document.name(), message.text()) {
+                if found.len() >= MAX_REMOTE_MANIFESTS {
+                    return Err(format!(
+                        "Drive metadata history contains more than {MAX_REMOTE_MANIFESTS} index documents; refusing cleanup until the history can be reconciled safely"
+                    ));
+                }
+
                 let media = Media::Document(document);
                 match download_remote_manifest(client, &media).await {
-                    Ok(manifest) => {
-                        if found.is_empty() && scanned > RECENT_WINDOW {
-                            // Collect nearby competing indices as the existing
-                            // merge protocol expects, not just the first hit.
+                    Ok((manifest, byte_len)) => {
+                        total_manifest_bytes = total_manifest_bytes
+                            .checked_add(byte_len)
+                            .ok_or_else(|| "Drive metadata history size overflow".to_string())?;
+                        if total_manifest_bytes > MAX_REMOTE_MANIFEST_BYTES {
+                            return Err(
+                                "Drive metadata history exceeds the 256 MiB reconciliation safety limit; no remote copies were deleted"
+                                    .to_string(),
+                            );
+                        }
+                        if !bounded_history_sweep && found.is_empty() && scanned > RECENT_WINDOW {
                             oldest_needed = remote_drive_scan_end(scanned);
                         }
                         found.push((message.id(), manifest));
@@ -8023,10 +8339,12 @@ async fn find_remote_manifests(
                 }
             }
         }
-        if scanned >= oldest_needed {
+
+        if !bounded_history_sweep && scanned >= oldest_needed {
             break;
         }
     }
+
     Ok(found)
 }
 
@@ -8155,22 +8473,191 @@ fn stale_manifest_ids(previous: &[i32], published: i32) -> Vec<i32> {
         .collect()
 }
 
+fn same_manifest_content_ignoring_revision(
+    left: &DriveManifestV1,
+    right: &DriveManifestV1,
+) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.revision = 0;
+    right.revision = 0;
+    left == right
+}
+
+fn reusable_remote_manifest(
+    remote: &[(i32, DriveManifestV1)],
+    candidate: &DriveManifestV1,
+    minimum_revision: i64,
+) -> Option<(i32, DriveManifestV1)> {
+    remote
+        .iter()
+        .filter(|(_, manifest)| {
+            manifest.revision >= minimum_revision
+                && same_manifest_content_ignoring_revision(candidate, manifest)
+        })
+        .max_by_key(|(_, manifest)| manifest.revision)
+        .map(|(message_id, manifest)| (*message_id, manifest.clone()))
+}
+
+const DRIVE_MANIFEST_CLEANUP_BATCH_SIZE: usize = 100;
+const DRIVE_MANIFEST_CLEANUP_MAX_BATCHES_PER_SYNC: usize = 10;
+const DRIVE_MANIFEST_CLEANUP_BACKOFF_BASE_MS: i64 = 60_000;
+const DRIVE_MANIFEST_CLEANUP_BACKOFF_MAX_MS: i64 = 86_400_000;
+
+fn queue_stale_manifest_ids(conn: &sqlite::Connection, message_ids: &[i32]) -> Result<(), String> {
+    let queued_at = now_ms();
+    for message_id in message_ids.iter().copied().filter(|id| *id > 0) {
+        conn.execute(format!(
+            "INSERT OR IGNORE INTO drive_manifest_cleanup_queue
+             (message_id, attempts, next_retry_at, queued_at)
+             VALUES ({message_id}, 0, 0, {queued_at})"
+        ))
+        .map_err(|e: sqlite::Error| {
+            format!("Failed to queue stale Drive metadata message {message_id}: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+fn due_manifest_cleanup_ids(
+    conn: &sqlite::Connection,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<i32>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT message_id FROM drive_manifest_cleanup_queue
+             WHERE next_retry_at <= ?
+             ORDER BY next_retry_at, queued_at, message_id
+             LIMIT ?",
+        )
+        .map_err(|e: sqlite::Error| e.to_string())?;
+    stmt.bind((1, now)).map_err(|e| e.to_string())?;
+    stmt.bind((2, limit as i64)).map_err(|e| e.to_string())?;
+
+    let mut ids = Vec::new();
+    while stmt.next().map_err(|e| e.to_string())? == sqlite::State::Row {
+        let id = stmt.read::<i64, _>(0).map_err(|e| e.to_string())?;
+        let id = i32::try_from(id)
+            .map_err(|_| "Invalid Telegram message ID in Drive cleanup queue".to_string())?;
+        if id > 0 {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn remove_manifest_cleanup_ids(
+    conn: &sqlite::Connection,
+    message_ids: &[i32],
+) -> Result<(), String> {
+    for message_id in message_ids.iter().copied().filter(|id| *id > 0) {
+        conn.execute(format!(
+            "DELETE FROM drive_manifest_cleanup_queue WHERE message_id = {message_id}"
+        ))
+        .map_err(|e: sqlite::Error| {
+            format!("Failed to acknowledge deleted Drive metadata message {message_id}: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+fn defer_manifest_cleanup_ids(
+    conn: &sqlite::Connection,
+    message_ids: &[i32],
+    now: i64,
+) -> Result<(), String> {
+    for message_id in message_ids.iter().copied().filter(|id| *id > 0) {
+        conn.execute(format!(
+            "UPDATE drive_manifest_cleanup_queue
+             SET attempts = attempts + 1,
+                 next_retry_at = {now} + MIN(
+                     {DRIVE_MANIFEST_CLEANUP_BACKOFF_MAX_MS},
+                     {DRIVE_MANIFEST_CLEANUP_BACKOFF_BASE_MS} * (1 << MIN(attempts, 10))
+                 )
+             WHERE message_id = {message_id}"
+        ))
+        .map_err(|e: sqlite::Error| {
+            format!("Failed to schedule Drive metadata cleanup retry for {message_id}: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+async fn retry_queued_manifest_cleanup(
+    client: &Client,
+    peer: &Peer,
+    db_pool: &DbConnection,
+    protected_message_ids: &HashSet<i32>,
+) -> Result<(), String> {
+    for _ in 0..DRIVE_MANIFEST_CLEANUP_MAX_BATCHES_PER_SYNC {
+        let pending = {
+            let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+            due_manifest_cleanup_ids(&conn, now_ms(), DRIVE_MANIFEST_CLEANUP_BATCH_SIZE * 10)?
+        };
+        let batch: Vec<i32> = pending
+            .into_iter()
+            .filter(|id| !protected_message_ids.contains(id))
+            .take(DRIVE_MANIFEST_CLEANUP_BATCH_SIZE)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+
+        match client.delete_messages(peer, &batch).await {
+            Ok(_) => {
+                let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+                remove_manifest_cleanup_ids(&conn, &batch)?;
+            }
+            Err(error) => {
+                let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+                defer_manifest_cleanup_ids(&conn, &batch, now_ms())?;
+                log::warn!(
+                    "Could not delete {} stale TeraRelay Drive metadata document(s); queued them for retry: {}",
+                    batch.len(),
+                    error
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn cleanup_stale_remote_manifests(
     client: &Client,
     peer: &Peer,
+    db_pool: &DbConnection,
     previous: &[i32],
     published: i32,
-) {
+) -> bool {
     let stale = stale_manifest_ids(previous, published);
-    if !stale.is_empty() {
-        if let Err(error) = client.delete_messages(peer, &stale).await {
+    if stale.is_empty() {
+        return true;
+    }
+
+    {
+        let conn = match db_pool.lock() {
+            Ok(conn) => conn,
+            Err(_) => {
+                log::warn!(
+                    "Applied TeraRelay Drive metadata, but the database was unavailable to queue stale remote manifests"
+                );
+                return false;
+            }
+        };
+        if let Err(error) = queue_stale_manifest_ids(&conn, &stale) {
             log::warn!(
-                "Applied TeraRelay Drive metadata, but could not delete {} stale copy/copies: {}",
-                stale.len(),
-                error
+                "Applied TeraRelay Drive metadata, but could not persist stale-manifest cleanup: {error}"
             );
+            return false;
         }
     }
+
+    let protected = HashSet::from([published]);
+    if let Err(error) = retry_queued_manifest_cleanup(client, peer, db_pool, &protected).await {
+        log::warn!("TeraRelay Drive metadata cleanup will retry on a later sync: {error}");
+    }
+    true
 }
 
 /// Identify old and new dentry names and cached inode attributes changed by
@@ -8385,6 +8872,18 @@ pub async fn cmd_drive_sync_metadata(
     state: State<'_, TelegramState>,
     db_pool: State<'_, DbConnection>,
 ) -> Result<DriveSyncResult, String> {
+    let result = cmd_drive_sync_metadata_inner(app_handle, state, db_pool).await;
+    if let Err(error) = &result {
+        log::warn!("drive sync failed: {error}");
+    }
+    result
+}
+
+async fn cmd_drive_sync_metadata_inner(
+    app_handle: AppHandle,
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<DriveSyncResult, String> {
     let _sync_guard = DRIVE_METADATA_SYNC_LOCK.lock().await;
     {
         let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
@@ -8401,6 +8900,19 @@ pub async fn cmd_drive_sync_metadata(
         });
     }
 
+    if crate::server::playback_active() {
+        let (revision, dirty) = {
+            let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+            state_row(&conn)?
+        };
+        log::info!("drive sync deferred while video playback is active");
+        return Ok(DriveSyncResult {
+            revision,
+            dirty,
+            source: "deferred-playback".to_string(),
+        });
+    }
+
     let client = {
         state
             .client
@@ -8409,13 +8921,50 @@ pub async fn cmd_drive_sync_metadata(
             .clone()
             .ok_or_else(|| "Telegram client is not connected".to_string())?
     };
-    let peer = resolve_peer(&client, None, &state.peer_cache).await?;
-    let remote = find_remote_manifests(&client, &peer).await?;
+    let peer = match resolve_peer(&client, None, &state.peer_cache).await {
+        Ok(peer) => peer,
+        Err(error) => {
+            log::warn!("drive sync: resolve Saved Messages peer failed: {error}");
+            return Err(error);
+        }
+    };
+    let history_sweep_required = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        !drive_manifest_history_sweep_complete(&conn)?
+    };
+    let remote = match find_remote_manifests(&client, &peer, history_sweep_required).await {
+        Ok(remote) => remote,
+        Err(error) => {
+            log::warn!("drive sync: find remote manifests failed: {error}");
+            return Err(error);
+        }
+    };
+    log::info!(
+        "drive sync: remote manifests found={} history_sweep={}",
+        remote.len(),
+        history_sweep_required
+    );
+
+    let protected_remote_ids: HashSet<i32> =
+        remote.iter().map(|(message_id, _)| *message_id).collect();
+    if let Err(error) =
+        retry_queued_manifest_cleanup(&client, &peer, &db_pool, &protected_remote_ids).await
+    {
+        log::warn!("TeraRelay Drive metadata cleanup retry deferred: {error}");
+    }
 
     let (local_revision, local_dirty, local_manifest) = {
         let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
         let (revision, dirty) = state_row(&conn)?;
-        (revision, dirty, build_manifest(&conn)?)
+        let manifest = match build_manifest(&conn) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                log::warn!("drive sync: build local manifest failed: {error}");
+                return Err(error);
+            }
+        };
+        log::info!("drive sync: local revision={revision} dirty={dirty}");
+        (revision, dirty, manifest)
     };
 
     let remote_canonical = {
@@ -8435,52 +8984,87 @@ pub async fn cmd_drive_sync_metadata(
     // snapshot. This prevents two offline computers from overwriting unrelated
     // folder/file operations when they reconnect.
     if local_dirty {
-        let mut manifest = match remote_canonical.as_ref() {
+        let candidate = match remote_canonical.as_ref() {
             Some(remote_manifest) => merge_drive_manifests(&local_manifest, remote_manifest)?,
             None => local_manifest.clone(),
         };
-        manifest.revision = manifest
-            .revision
-            .max(local_revision)
-            .max(now_ms())
-            .saturating_add(1);
         let stale_ids: Vec<i32> = remote.iter().map(|(id, _)| *id).collect();
-        let message_id = publish_manifest(&client, &app_handle, &peer, &manifest).await?;
+        let reusable = reusable_remote_manifest(&remote, &candidate, local_revision);
+        let (manifest, message_id, source) = match reusable {
+            Some((message_id, manifest)) => {
+                log::info!("drive sync: reusing already-published manifest message={message_id}");
+                (manifest, message_id, "merged-reused")
+            }
+            None => {
+                let mut manifest = candidate;
+                manifest.revision = manifest
+                    .revision
+                    .max(local_revision)
+                    .max(now_ms())
+                    .saturating_add(1);
+                let message_id = publish_manifest(&client, &app_handle, &peer, &manifest).await?;
+                (manifest, message_id, "merged-published")
+            }
+        };
         {
             let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
             ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
             apply_manifest_with_cursor(&conn, &manifest, Some(Some(message_id as i64)))?;
         }
-        cleanup_stale_remote_manifests(&client, &peer, &stale_ids, message_id).await;
+        let cleanup_queued =
+            cleanup_stale_remote_manifests(&client, &peer, &db_pool, &stale_ids, message_id).await;
+        if history_sweep_required && cleanup_queued {
+            if let Err(error) = complete_drive_manifest_history_sweep_if_needed(&db_pool, true) {
+                log::warn!("Drive metadata history sweep will be repeated: {error}");
+            }
+        }
         notify_native_drive_metadata_changed(&app_handle, Some(&local_manifest), Some(&manifest));
         return Ok(DriveSyncResult {
             revision: manifest.revision,
             dirty: false,
-            source: "merged-published".to_string(),
+            source: source.to_string(),
         });
     }
 
     if let Some(mut manifest) = remote_canonical {
-        // More than one valid remote index means concurrent or interrupted
-        // publication. Merge every copy and publish one canonical snapshot so
-        // all devices converge and stale metadata documents are cleaned.
+        // Multiple remote snapshots represent concurrent devices or interrupted
+        // publication. Merge every discovered branch before pruning old copies.
         if remote.len() > 1 {
             if local_revision >= manifest.revision {
                 manifest = merge_drive_manifests(&manifest, &local_manifest)?;
             }
-            manifest.revision = manifest
-                .revision
-                .max(local_revision)
-                .max(now_ms())
-                .saturating_add(1);
             let stale_ids: Vec<i32> = remote.iter().map(|(id, _)| *id).collect();
-            let message_id = publish_manifest(&client, &app_handle, &peer, &manifest).await?;
+            let reusable = reusable_remote_manifest(&remote, &manifest, local_revision);
+            let (manifest, message_id, source) = match reusable {
+                Some((message_id, manifest)) => {
+                    log::info!("drive sync: reusing merged remote manifest message={message_id}");
+                    (manifest, message_id, "remote-merged-reused")
+                }
+                None => {
+                    manifest.revision = manifest
+                        .revision
+                        .max(local_revision)
+                        .max(now_ms())
+                        .saturating_add(1);
+                    let message_id =
+                        publish_manifest(&client, &app_handle, &peer, &manifest).await?;
+                    (manifest, message_id, "remote-merged")
+                }
+            };
             {
                 let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
                 ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
                 apply_manifest_with_cursor(&conn, &manifest, Some(Some(message_id as i64)))?;
             }
-            cleanup_stale_remote_manifests(&client, &peer, &stale_ids, message_id).await;
+            let cleanup_queued =
+                cleanup_stale_remote_manifests(&client, &peer, &db_pool, &stale_ids, message_id)
+                    .await;
+            if history_sweep_required && cleanup_queued {
+                if let Err(error) = complete_drive_manifest_history_sweep_if_needed(&db_pool, true)
+                {
+                    log::warn!("Drive metadata history sweep will be repeated: {error}");
+                }
+            }
             notify_native_drive_metadata_changed(
                 &app_handle,
                 Some(&local_manifest),
@@ -8489,7 +9073,7 @@ pub async fn cmd_drive_sync_metadata(
             return Ok(DriveSyncResult {
                 revision: manifest.revision,
                 dirty: false,
-                source: "remote-merged".to_string(),
+                source: source.to_string(),
             });
         }
 
@@ -8499,6 +9083,12 @@ pub async fn cmd_drive_sync_metadata(
             ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
             apply_manifest_with_cursor(&conn, &manifest, Some(message_id))?;
             drop(conn);
+            if history_sweep_required {
+                if let Err(error) = complete_drive_manifest_history_sweep_if_needed(&db_pool, true)
+                {
+                    log::warn!("Drive metadata history sweep will be repeated: {error}");
+                }
+            }
             notify_native_drive_metadata_changed(
                 &app_handle,
                 Some(&local_manifest),
@@ -8511,11 +9101,11 @@ pub async fn cmd_drive_sync_metadata(
             });
         }
 
-        // Re-apply an equal revision too. A logical-file manifest may have been
-        // indexed after an earlier Drive sync skipped that entry, so this makes
-        // cross-device metadata eventually materialize without requiring a
-        // synthetic Drive edit.
-        if manifest.revision == local_revision {
+        // Equal revisions can still need reconciliation when local metadata
+        // was not materialized by an earlier sync. Preserve that repair path,
+        // but avoid a full SQLite replacement when every manifest record is
+        // already identical on this device.
+        if manifest.revision == local_revision && manifest != local_manifest {
             let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
             ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
             apply_manifest(&conn, &manifest)?;
@@ -8529,13 +9119,134 @@ pub async fn cmd_drive_sync_metadata(
     }
 
     // Even a no-op result must not describe an obsolete snapshot as clean.
-    let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-    ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
+    {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        ensure_drive_sync_snapshot_current(&conn, local_revision, local_dirty)?;
+    }
+    if history_sweep_required {
+        if let Err(error) = complete_drive_manifest_history_sweep_if_needed(&db_pool, true) {
+            log::warn!("Drive metadata history sweep will be repeated: {error}");
+        }
+    }
     Ok(DriveSyncResult {
         revision: local_revision,
         dirty: false,
         source: "current".to_string(),
     })
+}
+
+/// Download a Drive snapshot far enough to restore the shared-channel
+/// registry, without validating the virtual Drive folder tree. A collision in
+/// the Drive namespace must not hide already-created TeraRelay channels on a
+/// second device.
+async fn download_registry_manifest(
+    client: &Client,
+    media: &Media,
+) -> Result<DriveManifestV1, String> {
+    let mut data = Vec::new();
+    let mut download = client.iter_download(media).chunk_size(64 * 1024);
+    loop {
+        match download.next().await {
+            Ok(Some(chunk)) => {
+                if data.len() as u64 + chunk.len() as u64 > MAX_DRIVE_MANIFEST_BYTES {
+                    return Err("TeraRelay Drive metadata exceeds the safety limit".to_string());
+                }
+                data.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(format!(
+                    "Failed to download TeraRelay Drive metadata: {error}"
+                ))
+            }
+        }
+    }
+    let manifest: DriveManifestV1 = serde_json::from_slice(&data)
+        .map_err(|error| format!("Invalid TeraRelay Drive metadata: {error}"))?;
+    crate::commands::shared_channels::validate_records(&manifest.shared_channels)?;
+    Ok(manifest)
+}
+
+pub(crate) async fn find_registry_manifests(
+    client: &Client,
+    peer: &Peer,
+) -> Result<Vec<DriveManifestV1>, String> {
+    const REGISTRY_SCAN_WINDOW: usize = 2_000;
+    let mut manifests = Vec::new();
+    let mut messages = client.iter_messages(peer).limit(REGISTRY_SCAN_WINDOW);
+    while let Some(message) = messages.next().await.map_err(|e| e.to_string())? {
+        if let Some(Media::Document(document)) = message.media() {
+            if is_drive_manifest_document(document.name(), message.text()) {
+                match download_registry_manifest(client, &Media::Document(document)).await {
+                    Ok(manifest) => manifests.push(manifest),
+                    Err(error) => log::warn!(
+                        "Ignoring invalid shared-channel registry snapshot {}: {}",
+                        message.id(),
+                        error
+                    ),
+                }
+            }
+        }
+    }
+    Ok(manifests)
+}
+
+/// Restore shared-channel views from the newest remote Drive snapshots.
+/// This is deliberately registry-only: it never publishes Drive metadata and
+/// never applies folder/file changes, so it stays safe even when the cloud
+/// Drive index has a namespace collision that full sync must refuse.
+#[tauri::command]
+pub async fn cmd_drive_sync_shared_channel_registry(
+    state: State<'_, TelegramState>,
+    db_pool: State<'_, DbConnection>,
+) -> Result<usize, String> {
+    let client = {
+        state
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Telegram client is not connected".to_string())?
+    };
+    let peer = resolve_peer(&client, None, &state.peer_cache).await?;
+    let manifests = find_registry_manifests(&client, &peer).await?;
+    log::info!(
+        "Shared-channel registry found {} remote snapshot(s)",
+        manifests.len()
+    );
+    if manifests.is_empty() {
+        return Ok(0);
+    }
+
+    let mut records: BTreeMap<i64, crate::commands::shared_channels::SharedChannelRecord> =
+        BTreeMap::new();
+    for manifest in &manifests {
+        for record in manifest.shared_channels.iter().cloned() {
+            let id = record.channel_id;
+            match records.remove(&id) {
+                Some(current) => {
+                    records.insert(
+                        id,
+                        crate::commands::shared_channels::choose_newer(current, record)?,
+                    );
+                }
+                None => {
+                    records.insert(id, record);
+                }
+            }
+        }
+    }
+    let records: Vec<_> = records.into_values().collect();
+    log::info!(
+        "Shared-channel registry restored {} record(s)",
+        records.len()
+    );
+    {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        crate::commands::shared_channels::apply_records(&conn, &records)?;
+        crate::commands::shared_channels::refresh_aliases(&conn)?;
+    }
+    Ok(records.len())
 }
 
 #[cfg(test)]
@@ -14104,6 +14815,87 @@ mod tests {
     }
 
     #[test]
+    fn manifest_content_reuse_ignores_only_the_revision() {
+        let conn = memory_db();
+        let original = build_manifest(&conn).unwrap();
+        let mut same_content = original.clone();
+        same_content.revision += 10;
+
+        assert!(same_manifest_content_ignoring_revision(
+            &original,
+            &same_content
+        ));
+        assert_eq!(
+            reusable_remote_manifest(&[(42, same_content.clone())], &original, original.revision)
+                .map(|(id, _)| id),
+            Some(42)
+        );
+        assert!(reusable_remote_manifest(
+            &[(42, same_content.clone())],
+            &original,
+            same_content.revision + 1
+        )
+        .is_none());
+
+        same_content.directories.push(DriveDirectoryRecord {
+            id: "different-content".into(),
+            parent_id: None,
+            name: "Different".into(),
+            backing_logical_channel_id: None,
+            created_at: 1,
+            updated_at: 1,
+            trashed_at: None,
+        });
+        assert!(!same_manifest_content_ignoring_revision(
+            &original,
+            &same_content
+        ));
+        assert!(reusable_remote_manifest(
+            &[(42, same_content.clone())],
+            &original,
+            original.revision
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn manifest_cleanup_queue_persists_items_and_applies_retry_backoff() {
+        let conn = memory_db();
+        let queued_at = now_ms();
+
+        queue_stale_manifest_ids(&conn, &[13, 25, 25, -7, 0]).unwrap();
+        assert_eq!(
+            due_manifest_cleanup_ids(&conn, queued_at, 10).unwrap(),
+            vec![13, 25]
+        );
+
+        defer_manifest_cleanup_ids(&conn, &[13], queued_at).unwrap();
+        assert_eq!(
+            due_manifest_cleanup_ids(&conn, queued_at + 59_999, 10).unwrap(),
+            vec![25]
+        );
+        assert_eq!(
+            due_manifest_cleanup_ids(&conn, queued_at + 60_000, 10).unwrap(),
+            vec![25, 13]
+        );
+
+        remove_manifest_cleanup_ids(&conn, &[25]).unwrap();
+        assert_eq!(
+            due_manifest_cleanup_ids(&conn, queued_at + 60_000, 10).unwrap(),
+            vec![13]
+        );
+    }
+
+    #[test]
+    fn bounded_manifest_history_sweep_state_is_persisted() {
+        let conn = memory_db();
+        assert!(!drive_manifest_history_sweep_complete(&conn).unwrap());
+
+        mark_drive_manifest_history_sweep_complete(&conn).unwrap();
+        assert!(drive_manifest_history_sweep_complete(&conn).unwrap());
+    }
+
+    #[test]
     fn applying_manifest_refuses_corrupt_remote_cursor_without_replacing_local_filesystem() {
         let conn = memory_db();
         create_drive_directory(&conn, None, "Manifest version").unwrap();
@@ -17775,6 +18567,155 @@ mod tests {
             .expect("a tied deletion must not resurrect a V2 file");
         assert!(merged.v2_entries.is_empty());
         assert_eq!(merged.entries[0].trashed_at, Some(30));
+    }
+
+    #[test]
+    fn manifest_merge_resolves_sibling_name_collisions_from_offline_devices() {
+        let manifest = |entry_id: &str, updated_at: i64| DriveManifestV1 {
+            schema_version: DRIVE_SCHEMA_VERSION,
+            revision: 1,
+            crypto: None,
+            directories: Vec::new(),
+            entries: vec![DriveEntryRecord {
+                entry_id: entry_id.into(),
+                file_id: format!("{entry_id}-file"),
+                directory_id: None,
+                display_name: ".terarelay-posters.json".into(),
+                created_at: 1,
+                updated_at,
+                encryption_version: 0,
+                plaintext_size: None,
+                crypto_id: None,
+                content_fingerprint: None,
+                trashed_at: None,
+            }],
+            storage_channels: Vec::new(),
+            shared_channels: Vec::new(),
+            objects: Vec::new(),
+            parts: Vec::new(),
+            v2_entries: Vec::new(),
+            symlinks: Vec::new(),
+            permissions: Vec::new(),
+        };
+        let older = manifest("offline-a", 10);
+        let newer = manifest("offline-b", 20);
+        validate_manifest(&older).unwrap();
+        validate_manifest(&newer).unwrap();
+
+        for (left, right) in [(&older, &newer), (&newer, &older)] {
+            let merged = merge_drive_manifests(left, right)
+                .expect("two devices creating the same root filename must still sync");
+            let active: Vec<_> = merged
+                .entries
+                .iter()
+                .filter(|entry| entry.trashed_at.is_none())
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].entry_id, "offline-b");
+            let tombstoned = merged
+                .entries
+                .iter()
+                .find(|entry| entry.entry_id == "offline-a")
+                .unwrap();
+            assert!(tombstoned.trashed_at.is_some());
+        }
+    }
+
+    #[test]
+    fn manifest_merge_converges_on_one_active_storage_channel() {
+        let manifest = |backing_channel_id: i64, updated_at: i64| DriveManifestV1 {
+            schema_version: DRIVE_SCHEMA_VERSION,
+            revision: 1,
+            crypto: None,
+            directories: Vec::new(),
+            entries: Vec::new(),
+            storage_channels: vec![DriveStorageManifestRecord {
+                generation: backing_channel_id,
+                backing_channel_id,
+                state: "active".into(),
+                title: format!("Drive Storage {backing_channel_id}"),
+                created_at: 1,
+                updated_at,
+                retirement_reason: None,
+            }],
+            shared_channels: Vec::new(),
+            objects: Vec::new(),
+            parts: Vec::new(),
+            v2_entries: Vec::new(),
+            symlinks: Vec::new(),
+            permissions: Vec::new(),
+        };
+        let older = manifest(101, 10);
+        let newer = manifest(202, 20);
+        validate_manifest(&older).unwrap();
+        validate_manifest(&newer).unwrap();
+
+        for (left, right) in [(&older, &newer), (&newer, &older)] {
+            let merged = merge_drive_manifests(left, right)
+                .expect("offline storage generations must merge into one active channel");
+            let active: Vec<_> = merged
+                .storage_channels
+                .iter()
+                .filter(|channel| channel.state == "active")
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].backing_channel_id, 202);
+            let retired = merged
+                .storage_channels
+                .iter()
+                .find(|channel| channel.backing_channel_id == 101)
+                .unwrap();
+            assert_eq!(retired.state, "retired");
+        }
+    }
+
+    #[test]
+    fn manifest_merge_assigns_unique_generations_to_offline_storage_channels() {
+        let manifest = |backing_channel_id: i64, updated_at: i64| DriveManifestV1 {
+            schema_version: DRIVE_SCHEMA_VERSION,
+            revision: 1,
+            crypto: None,
+            directories: Vec::new(),
+            entries: Vec::new(),
+            storage_channels: vec![DriveStorageManifestRecord {
+                generation: 7,
+                backing_channel_id,
+                state: "active".into(),
+                title: format!("Drive Storage {backing_channel_id}"),
+                created_at: 1,
+                updated_at,
+                retirement_reason: None,
+            }],
+            shared_channels: Vec::new(),
+            objects: Vec::new(),
+            parts: Vec::new(),
+            v2_entries: Vec::new(),
+            symlinks: Vec::new(),
+            permissions: Vec::new(),
+        };
+        let older = manifest(101, 10);
+        let newer = manifest(202, 20);
+        validate_manifest(&older).unwrap();
+        validate_manifest(&newer).unwrap();
+
+        for (left, right) in [(&older, &newer), (&newer, &older)] {
+            let merged = merge_drive_manifests(left, right)
+                .expect("offline channels with the same generation must still merge");
+            let mut generations: Vec<_> = merged
+                .storage_channels
+                .iter()
+                .map(|channel| channel.generation)
+                .collect();
+            generations.sort_unstable();
+            assert_eq!(generations, vec![7, 8]);
+            let winner = merged
+                .storage_channels
+                .iter()
+                .find(|channel| channel.backing_channel_id == 202)
+                .unwrap();
+            assert_eq!(winner.generation, 7);
+            assert_eq!(winner.state, "active");
+        }
     }
 
     #[test]

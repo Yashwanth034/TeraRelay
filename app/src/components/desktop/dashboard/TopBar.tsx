@@ -1,4 +1,5 @@
 import {
+    Clapperboard,
     Globe,
     Copy,
     ClipboardList,
@@ -10,6 +11,7 @@ import {
     RefreshCw,
     Settings,
     Share2,
+    Sparkles,
     Sun,
     X,
 } from 'lucide-react';
@@ -21,6 +23,7 @@ import { open } from '@tauri-apps/plugin-shell';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { toast } from 'sonner';
 import { useEffect, useRef, useState } from 'react';
+import { CHANNEL_VIEW_SORTS, CHANNEL_VIEW_SORT_LABELS, type ChannelViewSort } from '../../../channelViewSort';
 import { validateNativeDriveMountStatus, type NativeDriveMountStatus } from '../../../driveMountStatus';
 import { validateDriveSyncResult, validateDriveSnapshot } from '../../../deviceContinuity';
 import { publishVerifiedDriveSync } from '../../../driveSyncSignal';
@@ -43,8 +46,7 @@ interface TopBarProps {
     onSelectAll?: () => void;
     viewMode: 'grid' | 'list';
     setViewMode: (mode: 'grid' | 'list') => void;
-    searchTerm: string;
-    onSearchChange: (term: string) => void;
+    onOpenSearch: () => void;
     onSettingsClick: () => void;
     onRemoteUploadClick: () => void;
     readOnly?: boolean;
@@ -52,6 +54,13 @@ interface TopBarProps {
     channelFileCount?: number;
     channelCategoryLabel?: string;
     onChannelInfo?: () => void;
+    postersEnabled?: boolean;
+    channelViewMode?: 'list' | 'posters';
+    setChannelViewMode?: (mode: 'list' | 'posters') => void;
+    onFetchPosters?: () => void;
+    postersBusy?: boolean;
+    viewSort?: ChannelViewSort;
+    onViewSort?: (sort: ChannelViewSort) => void;
 }
 
 export function TopBar({
@@ -66,8 +75,7 @@ export function TopBar({
     onSelectAll,
     viewMode,
     setViewMode,
-    searchTerm,
-    onSearchChange,
+    onOpenSearch,
     onSettingsClick,
     onRemoteUploadClick,
     readOnly = false,
@@ -75,6 +83,13 @@ export function TopBar({
     channelFileCount,
     channelCategoryLabel,
     onChannelInfo,
+    postersEnabled = false,
+    channelViewMode = 'list',
+    setChannelViewMode,
+    onFetchPosters,
+    postersBusy = false,
+    viewSort = 'oldest',
+    onViewSort,
 }: TopBarProps) {
     const { theme, toggleTheme } = useTheme();
     const { t } = useTranslation();
@@ -121,14 +136,22 @@ export function TopBar({
             }
         };
         void refreshDrive();
-        const timer = window.setInterval(() => { void refreshDrive(); }, 15_000);
+        const timer = window.setInterval(() => {
+            if (document.hidden) return;
+            void refreshDrive();
+        }, 15_000);
+        const onVisible = () => {
+            if (!document.hidden) void refreshDrive();
+        };
         window.addEventListener('focus', refreshDrive);
+        document.addEventListener('visibilitychange', onVisible);
         return () => {
             disposed = true;
             ++driveMountLifecycleRef.current;
             ++driveStatusEpochRef.current;
             window.clearInterval(timer);
             window.removeEventListener('focus', refreshDrive);
+            document.removeEventListener('visibilitychange', onVisible);
         };
     }, []);
 
@@ -492,9 +515,18 @@ export function TopBar({
             }
         };
 
-        checkProxy();
-        const interval = setInterval(checkProxy, 5000);
-        return () => clearInterval(interval);
+        const checkVisibleProxy = () => {
+            if (document.hidden) return;
+            void checkProxy();
+        };
+        checkVisibleProxy();
+        const interval = setInterval(checkVisibleProxy, 5000);
+        const onVisible = () => checkVisibleProxy();
+        document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            clearInterval(interval);
+            document.removeEventListener('visibilitychange', onVisible);
+        };
     }, [settings.proxyEnabled, settings.proxyLiveStateEnabled]);
 
     const proxyTone = !proxyStatus
@@ -586,27 +618,14 @@ export function TopBar({
                     )}
                 </div>
             ) : (
-                <div className="tr-topbar__search">
-                    <Search />
-                    <input
-                        type="text"
-                        placeholder={t('common.search_placeholder')}
-                        value={searchTerm}
-                        onChange={(e) => onSearchChange(e.target.value)}
-                        aria-label={t('common.search_placeholder')}
-                    />
-                    {searchTerm && (
-                        <button
-                            type="button"
-                            className="tr-topbar__search-clear"
-                            onClick={() => onSearchChange('')}
-                            aria-label={t('files.clear_selection')}
-                            title={t('files.clear_selection')}
-                        >
-                            <X className="w-3.5 h-3.5" />
-                        </button>
-                    )}
-                </div>
+                <PremiumIconButton
+                    className="tr-topbar__search-button"
+                    label={t('search.iconLabel')}
+                    tone="primary"
+                    onClick={onOpenSearch}
+                >
+                    <Search className="h-4 w-4" />
+                </PremiumIconButton>
             )}
 
             <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
@@ -705,6 +724,21 @@ export function TopBar({
                 )}
 
                 <div className="tr-topbar__actions">
+                    {channelMode && onViewSort && (
+                        <label className="flex items-center gap-1.5 text-xs text-telegram-subtext">
+                            <span className="sr-only">Sort this channel</span>
+                            <select
+                                aria-label="Sort this channel"
+                                className="h-8 max-w-[9.5rem] rounded-lg border border-telegram-border bg-telegram-surface px-2 text-xs font-medium text-telegram-text"
+                                value={viewSort}
+                                onChange={(event) => onViewSort(event.target.value as ChannelViewSort)}
+                            >
+                                {CHANNEL_VIEW_SORTS.map((sort) => (
+                                    <option key={sort} value={sort}>{CHANNEL_VIEW_SORT_LABELS[sort]}</option>
+                                ))}
+                            </select>
+                        </label>
+                    )}
                     <PremiumIconButton
                         label={t('files.download_folder')}
                         onClick={onDownloadFolder}
@@ -718,6 +752,35 @@ export function TopBar({
                             onClick={onRemoteUploadClick}
                         >
                             <Globe />
+                        </PremiumIconButton>
+                    )}
+
+                    {channelMode && postersEnabled && setChannelViewMode && (
+                        <div className="tr-topbar__view-toggle" role="group" aria-label="Channel layout">
+                            <PremiumIconButton
+                                label="List view"
+                                active={channelViewMode === 'list'}
+                                onClick={() => setChannelViewMode('list')}
+                            >
+                                <List />
+                            </PremiumIconButton>
+                            <PremiumIconButton
+                                label="Poster view"
+                                active={channelViewMode === 'posters'}
+                                onClick={() => setChannelViewMode('posters')}
+                            >
+                                <Clapperboard />
+                            </PremiumIconButton>
+                        </div>
+                    )}
+
+                    {channelMode && postersEnabled && !readOnly && onFetchPosters && (
+                        <PremiumIconButton
+                            label={postersBusy ? 'Fetching posters…' : 'Fetch posters'}
+                            disabled={postersBusy}
+                            onClick={onFetchPosters}
+                        >
+                            <Sparkles className={postersBusy ? 'animate-spin' : ''} />
                         </PremiumIconButton>
                     )}
 

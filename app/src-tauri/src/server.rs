@@ -1401,7 +1401,7 @@ async fn build_logical_stream_response(
                 use futures::StreamExt;
                 let _playback = ActivePlayback::begin();
                 const CHUNK_SIZE: u64 = 524_288;
-                const PREFETCH_SIZE: u64 = 1 * 1024 * 1024;
+                const PREFETCH_SIZE: u64 = 1024 * 1024;
 
                 // Run the actual fetch in a spawned task and drain via channel.
                 // When the player seeks/closes the HTTP connection, this stream is

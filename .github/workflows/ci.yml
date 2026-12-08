@@ -110,7 +110,7 @@ jobs:
         run: node check-i18n.cjs
 
       - name: JavaScript dependency audit
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=low
 
       - name: Rust format
         working-directory: app/src-tauri

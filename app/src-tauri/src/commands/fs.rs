@@ -4337,12 +4337,6 @@ where
     }
 }
 
-/// Downloads one part into its byte region [region_start, region_start + expected_len)
-/// of the destination file, with per-chunk cancellation, retry and throttling.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Split-part worker carries explicit byte region, integrity and cancellation context"
-)]
 /// Best-effort durable checkpoint for fully written bytes when a part stops
 /// early (pause, cancel, or error). The bytes are already on disk, so keeping
 /// them lets the next attempt continue from the pause point instead of rewinding
@@ -4363,6 +4357,12 @@ async fn confirm_partial_progress(
     }
 }
 
+/// Downloads one part into its byte region [region_start, region_start + expected_len)
+/// of the destination file, with per-chunk cancellation, retry and throttling.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Split-part worker carries explicit byte region, integrity and cancellation context"
+)]
 async fn download_part_to_region(
     client: &grammers_client::Client,
     media: &Media,
@@ -4380,8 +4380,7 @@ async fn download_part_to_region(
     confirmed: u64,
     output: &crate::download_output::DownloadOutput,
 ) -> Result<(), String> {
-    const CONFIRM_BATCH_BYTES: u64 =
-        (CONFIRM_BATCH_CHUNKS as u64) * (BOOST_DOWNLOAD_CHUNK_SIZE as u64);
+    const CONFIRM_BATCH_BYTES: u64 = CONFIRM_BATCH_CHUNKS * (BOOST_DOWNLOAD_CHUNK_SIZE as u64);
 
     // Resume from the longest durable prefix of this part. Confirmed regions are
     // an in-order prefix because a batch is committed only after every chunk in

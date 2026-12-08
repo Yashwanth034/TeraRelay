@@ -371,7 +371,7 @@ fn detect_open_with_video_apps() -> Vec<OpenWithVideoApp> {
 pub fn cmd_list_open_with_video_apps() -> Vec<OpenWithVideoApp> {
     #[cfg(target_os = "linux")]
     {
-        return detect_open_with_video_apps();
+        detect_open_with_video_apps()
     }
 
     #[cfg(not(target_os = "linux"))]

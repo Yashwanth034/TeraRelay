@@ -24,11 +24,29 @@ TeraRelay may run local HTTP services for application streaming/API features. Th
 
 ## Dependency security
 
+### Current dependency audit (2026-12-08)
+
+The current working tree has been re-audited after dependency remediation. These dependency fixes are not retroactively included in the already-published `v0.2.7` packages; a new Linux package release must be built from the updated commit to ship them.
+
+- **npm:** `npm ci`, `npm audit --audit-level=low`, and `npm ls` pass. The audit reports zero vulnerabilities at every severity. The deprecated `i18next-parser` package and its legacy dependency chain were removed and replaced with `i18next-cli 1.97.0`. The CLI's `minimatch` dependency is locked to `11.0.11`, matching its `glob 14` dependency and outside the affected advisory range. The locale extraction dry run, all 43 frontend tests, and the production frontend build pass.
+- **Rust:** `cargo audit --file Cargo.lock` reports no vulnerability findings and no yanked crates. The yanked `async-executor`, `clipboard-win`, and `pin-project-lite` lock entries were updated. Nine non-blocking upstream notices remain; they are not suppressed with advisory ignores.
+
+The remaining Rust notices are tracked here:
+
+| Advisory | Affected dependency | Current constraint and follow-up |
+| --- | --- | --- |
+| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) | `chrono 0.4.45` | Chrono is marked unmaintained and has no patched release. TeraRelay uses it directly and through pinned Grammers and librqbit dependencies. Migrate first-party date/time use to a maintained alternative, then remove the remaining transitive uses when those upstream dependencies permit it. |
+| [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370) | `proc-macro-error 1.0.4` | Unmaintained; pulled through GTK3-era `glib-macros 0.18`. No safe isolated lockfile update exists. Revisit with the coordinated GTK/Tauri native stack migration. |
+| [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371), [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370), [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372) | `zbus_names`, `zvariant`, `zvariant_derive` | These crates are marked unmaintained after being incorporated into `zbus 6`. TeraRelay's stable Tauri 2 opener/single-instance plugin dependency line still requires `zbus 5`; do not force a major-version override. Move when compatible Tauri 2 plugin releases support the merged stack. |
+| [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429) | `glib 0.18.5` | This is an unsoundness advisory affecting `VariantStrIter`; the fix is in `glib 0.20`. The current Tauri 2 Linux tray/runtime uses the GTK3 `glib 0.18` line. Upgrade GTK/Tauri/tray dependencies together and rerun Linux native QA; do not force `glib 0.20` into the GTK3 dependency graph. |
+
+The nine audit warnings are duplicate package-version instances of these six advisory IDs. They are upstream maintenance/unsoundness notices, not vulnerability findings reported by the current RustSec scan. In particular, the GLib iterator advisory is a real upstream soundness issue and remains open until the native stack is upgraded. Re-run both audits after every dependency change and before publishing a new release.
+
 Before a release, run:
 
 ```bash
 cd app
-npm audit --audit-level=high
+npm audit --audit-level=low
 cd src-tauri
 cargo audit
 ```
@@ -43,13 +61,13 @@ The narrow vendored Grammers transport patch retains version 0.8.1 and the origi
 
 The dependency regression crates share the application's workspace and lockfile. Upstream demonstration targets and external-reference-library comparison tests are excluded because their development-only dependencies reintroduced ringbuf 0.4; the native uTP buffer and loopback transport tests remain. This does not disable torrent or proxy functionality in TeraRelay.
 
-Cargo audit still prints its default non-fatal upstream warnings, including unmaintained packages, GLib/Tokio unsoundness advisories and a yanked clipboard-win version. They remain visible; a successful mandatory vulnerability gate is not a claim that every dependency or platform is risk-free. Actual release/CI evidence must still be checked before publishing.
+At the 2026-10-28 v0.2.1 checkpoint, Cargo audit still printed non-fatal upstream warnings, including unmaintained packages, GLib/Tokio unsoundness advisories and a yanked `clipboard-win` version. The yanked lockfile entry was subsequently updated; see the current audit above. The remaining maintenance and GLib soundness warnings are tracked rather than suppressed.
 
-### JavaScript build dependencies
+### Historical JavaScript build dependency notes (October 2026)
 
 The `source-map-js` fix introduced in v0.1.1 remains in the locked graph. On 2026-10-12, `npm audit --json` for v0.2.0 reported zero vulnerabilities at every severity. Continue checking the locked dependency graph before every release.
 
-**2026-10-21 frontend security recheck:** A fresh `npm audit --audit-level=high --json` identified **one high-severity Vite vulnerability** in the locked `vite 7.3.6` (Windows `launch-editor` argument/command handling, advisories `GHSA-698v-4r3x-3vcv`, `GHSA-r825-w8mm-5pxw`, and `GHSA-587h-7wmj-h5pm`). A **lockfile-only** `npm update vite --package-lock-only --ignore-scripts --no-audit --no-fund` moved the single `node_modules/vite` lock entry to **7.3.7**, preserving `package.json` (range `^7.0.4`) and installed `node_modules` byte-for-byte. The new lock entry includes npm's resolved tarball integrity. A second real `npm audit --audit-level=high --json` **exited 0 with zero vulnerabilities at all severities**. `scripts/check-source.sh` also passed after moving the synthetic native CI Vite log to the ephemeral GitHub runner's `RUNNER_TEMP` rather than embedding a private QA path in tracked workflow source. This is an **audited lockfile repair**, not a local runtime check of the newly locked Vite binary; no new npm packages were installed. CI already contains `npm ci` and `npm audit --audit-level=high` and must perform actual runtime verification when authorized to run remotely. The unrelated three nonwaived **RustSec advisories remain**.
+**2026-10-21 frontend security recheck:** A fresh `npm audit --audit-level=high --json` identified **one high-severity Vite vulnerability** in the locked `vite 7.3.6` (Windows `launch-editor` argument/command handling, advisories `GHSA-698v-4r3x-3vcv`, `GHSA-r825-w8mm-5pxw`, and `GHSA-587h-7wmj-h5pm`). A **lockfile-only** `npm update vite --package-lock-only --ignore-scripts --no-audit --no-fund` moved the single `node_modules/vite` lock entry to **7.3.7**, preserving `package.json` (range `^7.0.4`) and installed `node_modules` byte-for-byte. The new lock entry includes npm's resolved tarball integrity. A second real `npm audit --audit-level=high --json` **exited 0 with zero vulnerabilities at all severities**. `scripts/check-source.sh` also passed after moving the synthetic native CI Vite log to the ephemeral GitHub runner's `RUNNER_TEMP` rather than embedding a private QA path in tracked workflow source. This is an **audited lockfile repair**, not a local runtime check of the newly locked Vite binary; no new npm packages were installed. At that historical checkpoint CI used `npm audit --audit-level=high`; the current CI and release gates now use `--audit-level=low` to reject advisories at every severity. At the 2026-10-21 checkpoint, three nonwaived **RustSec advisories remained**; that historical count is superseded by the current audit summary above.
 
 ### v0.2.4 dependency security recheck (2026-11-09)
 
@@ -85,7 +103,7 @@ Follow up with compatible Grammers/Hickory and librqbit/ringbuf updates, then re
 
 ### 2026-10-18 development-worktree audit (not a released fix)
 
-Using the RustSec advisory database updated 2026-10-17, the existing lockfile initially reported **18 vulnerability entries**, including newly reported advisories against `rustls`, `quinn-proto`, and two versions of `zip`. A targeted patch-level lockfile update moved `rustls 0.23.45 -> 0.23.46` and `quinn-proto 0.11.15 -> 0.11.18` without changing TeraRelay's declared API dependencies. The subsequent `cargo audit --json` reports **9 remaining vulnerability entries** and still exits nonzero; no advisory was suppressed or ignored. Full serial Rust tests after the code and lockfile edits passed **427/427**, with 2 pre-existing ignored, and the development build succeeded. `npm audit --audit-level=high` reported zero JavaScript vulnerabilities.
+Historical snapshot using the RustSec advisory database updated 2026-10-17: the then-current lockfile initially reported **18 vulnerability entries**, including newly reported advisories against `rustls`, `quinn-proto`, and two versions of `zip`. A targeted patch-level lockfile update moved `rustls 0.23.45 -> 0.23.46` and `quinn-proto 0.11.15 -> 0.11.18` without changing TeraRelay's declared API dependencies. That historical `cargo audit --json` then reported **9 remaining vulnerability entries** and exited nonzero; no advisory was suppressed or ignored. This snapshot is superseded by the current audit summary above. Full serial Rust tests after the code and lockfile edits passed **427/427**, with 2 pre-existing ignored, and the development build succeeded. `npm audit --audit-level=high` reported zero JavaScript vulnerabilities.
 
 The remaining RustSec entries are: `RUSTSEC-2026-0118` and `RUSTSEC-2026-0119` in `hickory-proto 0.25.2`, `RUSTSEC-2026-0293` in `ringbuf 0.4.8`, and `RUSTSEC-2026-0367`, `RUSTSEC-2026-0368`, `RUSTSEC-2026-0369` each reported against both `zip 2.4.2` and `zip 4.6.1`. The audit additionally reports seven unmaintained package warnings and one unsoundness warning. TeraRelay's direct `zip 2.4.2` usage in the ZIP viewer uses `ZipArchive::by_index` rather than the vulnerable bulk `extract()` API. **However, the Windows-only path of `tauri-plugin-updater 2.13.2` depends on `zip 4.6.1` and does call `ZipArchive::extract(&temp_dir)`** (`updater.rs`, Windows `Update::extract_zip`). Its normal `Update::download` verifies the archive's updater signature before returning bytes, and TeraRelay's frontend calls `downloadAndInstall`, which reduces exposure to unauthenticated archives but does not patch the underlying extraction vulnerability. Do not claim that the ZIP advisories are entirely unreachable. Replace or patch this dependency through an upstream-compatible update and verify the Windows installer update flow on an actual Windows runner. Neither this assessment nor the existing Hickory/ringbuf reachability assessments removes the vulnerable packages.
 

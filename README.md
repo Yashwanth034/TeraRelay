@@ -143,7 +143,7 @@ Check the frontend:
 cd app                       # from repository root
 npm ci
 npm run build
-npm audit --audit-level=high
+npm audit --audit-level=low
 node check-i18n.cjs
 ```
 

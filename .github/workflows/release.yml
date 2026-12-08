@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release-security-gate:
-    name: Block release on RustSec or high-severity npm advisories
+    name: Block release on RustSec vulnerabilities or npm advisories
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -38,9 +38,9 @@ jobs:
         working-directory: app/src-tauri
         run: cargo audit --file Cargo.lock
 
-      - name: Reject high-severity frontend vulnerabilities
+      - name: Reject frontend vulnerabilities at every severity
         working-directory: app
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=low
 
   release-capabilities:
     name: Detect signed release targets

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the production Drive HTTP range reader against a real loopback HTTP fixture."""
 from pathlib import Path
-import json
+import runpy
 import subprocess
 import tempfile
 root = Path(__file__).resolve().parent.parent
@@ -16,24 +16,10 @@ helper = source[
     source.index("    #[cfg(all(test, target_os = \"linux\"))]\n    mod drive_large_range_retry_tests")
 ]
 cargo_root = root / "app/src-tauri"
-metadata = subprocess.run(
-    ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
-    cwd=cargo_root,
-    capture_output=True,
-    check=True,
-    text=True,
+support = runpy.run_path(str(Path(__file__).with_name("rust-fixture-support.py")))
+deps, externs = support["load_linux_rust_dependencies"](
+    cargo_root, ["reqwest", "urlencoding", "log"]
 )
-target = Path(json.loads(metadata.stdout)["target_directory"])
-externs = []
-dependency_dirs = set()
-for name in ["reqwest", "urlencoding", "log"]:
-    found = sorted(target.rglob("lib" + name + "-*.rlib"), key=lambda p: p.stat().st_mtime, reverse=True)
-    assert found, f"Compile Linux Rust test dependencies before this check (missing {name} rlib below {target})"
-    dependency_dirs.add(found[0].parent)
-    externs += ["--extern", name + "=" + str(found[0])]
-dependency_dirs.update(path.parent for pattern in ("lib*.rlib", "lib*.so") for path in target.rglob(pattern))
-for directory in sorted(dependency_dirs):
-    externs += ["-L", "dependency=" + str(directory)]
 rust = r"""
 use std::io::{Read, Write};
 use std::net::TcpListener;

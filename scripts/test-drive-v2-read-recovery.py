@@ -4,7 +4,7 @@ Metadata and app/key access are fixture boundaries; no live Telegram, UI or
 encrypted-read claims are made by this test.
 """
 from pathlib import Path
-import json
+import runpy
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parent.parent
@@ -26,24 +26,15 @@ a=source.index("        fn fetch_v2_plain_crypto_chunk(")
 b=source.index("        fn fetch_remote_block(",a)
 method=source[a:b]
 cargo_root=root/"app/src-tauri"
-metadata=subprocess.run(["cargo","metadata","--locked","--format-version","1","--no-deps"],cwd=cargo_root,capture_output=True,check=True,text=True)
-target=Path(json.loads(metadata.stdout)["target_directory"])
-deps=target
-externs=[]
-dependency_dirs=set()
-for name in ["reqwest","urlencoding","sha2","libc","rand","log"]:
-    paths=sorted(target.rglob("lib"+name+"-*.rlib"),key=lambda p:p.stat().st_mtime,reverse=True)
-    assert paths,f"Compile Linux Rust test dependencies first (missing {name} rlib below {target})"
-    dependency_dirs.add(paths[0].parent)
-    externs+=["--extern",name+"="+str(paths[0])]
-dependency_dirs.update(path.parent for pattern in ("lib*.rlib","lib*.so") for path in target.rglob(pattern))
-for directory in sorted(dependency_dirs):
-    externs+=["-L","dependency="+str(directory)]
+support=runpy.run_path(str(Path(__file__).with_name("rust-fixture-support.py")))
+deps,externs=support["load_linux_rust_dependencies"](
+    cargo_root, ["reqwest", "urlencoding", "sha2", "libc", "rand", "log"]
+)
 rust = ('#[path = "' + str(root / 'app/src-tauri/src/cache_directory.rs')
         + '"] mod cache_directory;\n') + r'''
 use std::path::{Path,PathBuf};
 use std::fs::{File,OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt,FileExt as UnixFileExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::{Read,Write};
 use std::net::TcpListener;
 use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}};
@@ -66,10 +57,6 @@ impl FrozenV2Locations {
         if id!=self.object_id || index!=0 {return Err("Frozen V2 block location is missing".into())}
         Ok((self.block.clone(),self.part.clone()))
     }
-}
-#[cfg(unix)]
-fn positioned_read(file:&File,data:&mut [u8],offset:u64)->std::io::Result<usize>{
-    UnixFileExt::read_at(file,data,offset)
 }
 mod drive_stream { pub const DRIVE_ENCRYPTED_CHUNK_OVERHEAD:u64=45; }
 mod drive_crypto {

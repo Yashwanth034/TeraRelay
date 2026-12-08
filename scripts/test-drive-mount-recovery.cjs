@@ -35,6 +35,11 @@ function harness(options={}){
   addEventListener:(name,fn)=>listeners.set(name,fn),
   removeEventListener:(name,fn)=>{if(listeners.get(name)===fn)listeners.delete(name)}
  },
+ document:{
+  hidden:false,
+  addEventListener:(name,fn)=>listeners.set('document:'+name,fn),
+  removeEventListener:(name,fn)=>{if(listeners.get('document:'+name)===fn)listeners.delete('document:'+name)}
+ },
  invoke:async command=>{
   calls.push(command);
   if(command==='cmd_drive_status'){
@@ -88,6 +93,7 @@ function harness(options={}){
    classifyDeviceContinuity:()=>({directoryCount:0,fileCount:0,restoredFromRemote:false,needsDriveUnlock:false,syncSource:null}),
    validateDriveSnapshot:v=>v,validateDriveSyncResult:v=>v,validateDriveCryptoStatus:v=>v,
    console:{warn:()=>{}},window:{setInterval:()=>1,clearInterval:()=>{}},
+   document:{hidden:false,addEventListener(){},removeEventListener(){}},
    invoke:async command=>{calls.push(command);
     if(command==='cmd_drive_sync_metadata')return sync.promise;
     if(command==='cmd_drive_get_snapshot')return snapshot;

@@ -87,7 +87,7 @@ for(const completesEarly of [false,true])test(completesEarly
  assert.ok(watchdog,'pending startup needs a delayed recovery notice');
  const cleanup=watchdog();
  assert.equal(timers.size,1);
- assert.equal([...timers.values()][0].ms,8000);
+ assert.equal([...timers.values()][0].ms,25000);
  assert.ok(!text(h.render()).includes('Retry now'));
  if(completesEarly){
   finishRestore(true);

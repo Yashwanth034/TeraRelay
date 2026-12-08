@@ -5,15 +5,27 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('../app/node_modules/typescript');
 
-const channelFolderTreeModule = { exports: {} };
-const channelFolderTreeSource = fs.readFileSync(path.join(__dirname, '../app/src/channelFolderTree.ts'), 'utf8');
-vm.runInNewContext(ts.transpileModule(channelFolderTreeSource, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, {
-  module: channelFolderTreeModule,
-  exports: channelFolderTreeModule.exports,
+function loadTypeScriptModule(relativePath, dependencies = {}) {
+  const module = { exports: {} };
+  const source = fs.readFileSync(path.join(__dirname, relativePath), 'utf8');
+  const output = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  vm.runInNewContext(output, {
+    module,
+    exports: module.exports,
+    require: key => dependencies[key] ?? {},
+  });
+  return module.exports;
+}
+
+const channelFolderTree = loadTypeScriptModule('../app/src/channelFolderTree.ts');
+const channelViewSort = loadTypeScriptModule('../app/src/channelViewSort.ts');
+const mediaKeys = loadTypeScriptModule('../app/src/mediaKeys.ts');
+const posterItems = loadTypeScriptModule('../app/src/posterItems.ts', {
+  './channelFolderTree.ts': channelFolderTree,
+  './mediaKeys.ts': mediaKeys,
 });
-const channelFolderTree = channelFolderTreeModule.exports;
 
 // No DOM test runner is installed. Run the real components and handlers against
 // a small lifecycle/geometry adapter; UI integration is verified separately.
@@ -27,6 +39,7 @@ function mount(name, imports = {}) {
     set scrollTop(value) { scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
   };
   const element = (type, props, key) => ({ type, props: props || {}, key });
+  const document = { addEventListener() {}, removeEventListener() {}, createElement: () => ({ style: {}, remove() {} }) };
   const changed = (a, b) => !a || !b || a.length !== b.length || a.some((v, i) => v !== b[i]);
   const react = {
     useState(initial) {
@@ -58,7 +71,7 @@ function mount(name, imports = {}) {
   const primitive = new Proxy({}, { get: (_, key) => props => element(key, props) });
   const source = fs.readFileSync(path.join(__dirname, '../app/src/components/desktop/dashboard', name + '.tsx'), 'utf8');
   const module = { exports: {} };
-  const window = { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, setInterval() { return 1; }, clearInterval() {} };
+  const window = { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, setInterval() { return 1; }, clearInterval() {}, setTimeout() { return 1; }, clearTimeout() {}, localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} } };
   class ResizeObserver {
     constructor(callback) { this.callback = callback; observers.push(this); }
     observe() {}
@@ -85,16 +98,19 @@ function mount(name, imports = {}) {
     '@tauri-apps/api/core': { invoke: async () => ({ members: [] }) },
     '../../../context/ThemeContext': { useTheme: () => ({ theme: 'dark', toggleTheme() {} }) },
     '../../../context/SettingsContext': { useSettings: () => ({ settings: { language: 'en' } }) },
-    '../../../utils': { displayFileName: value => value, formatBytes: String, isMediaFile: () => false, isPdfFile: () => false },
+    '../../../utils': { displayFileName: value => value, formatBytes: String, isMediaFile: () => false, isPdfFile: () => false, isVideoFile: () => false, createDragGhost: () => ({ style: {}, remove() {} }) },
     '../../../filePresentation': { getPremiumFileTitle: file => file.name, getPremiumFileMeta: () => 'File' },
     '../../../channelFolderTree': channelFolderTree,
+    '../../../channelViewSort': channelViewSort,
+    '../../../posterItems': posterItems,
+    '../../../mediaKeys': mediaKeys,
     '../../../hooks/useVideoMetadata': { useVideoMetadata: () => ({ data: null, isLoading: false }) },
     '../../../hooks/useCachedVariants': { useCachedVariants: () => ({ data: [] }) },
     sonner: { toast: { success() {}, error() {} } }, ...imports,
   };
   vm.runInNewContext(ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-  }).outputText, { module, exports: module.exports, require: key => dependencies[key] || primitive, window, ResizeObserver, Date, Set, console, getComputedStyle: () => ({ paddingLeft: '0', paddingRight: '0' }) });
+  }).outputText, { module, exports: module.exports, require: key => dependencies[key] || primitive, window, document, ResizeObserver, Date, Set, console, getComputedStyle: () => ({ paddingLeft: '0', paddingRight: '0' }) });
   return { scroller, observers, render(props) {
     cursor = 0; pending = [];
     const tree = module.exports[name](props);

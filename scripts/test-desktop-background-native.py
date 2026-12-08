@@ -66,7 +66,9 @@ if args.cache_policy:
         protected[path] = path.read_bytes()
     blocks = profile / "cache/io.terarelay.desktop/drive/blocks/cache-fixture"
     blocks.mkdir(parents=True)
-    for index in range(3):
+    # Mirror cache_cleanup::DRIVE_CACHE_BYTES: 128 MiB plus framing allowance.
+    # Nine sparse 16 MiB blocks exceed the real budget and force eviction.
+    for index in range(9):
         with (blocks / ("cipher-%016x.bin" % index)).open("wb") as f:
             f.truncate(16 * 1024 * 1024 + 45)
     (blocks / "active.tmp").write_bytes(b"pending cache write")
@@ -318,7 +320,9 @@ def worker():
                 assert all(path.read_bytes() == content for path, content in protected.items())
                 assert (blocks / "active.tmp").read_bytes() == b"pending cache write"
                 cached = sum(p.stat().st_size for p in blocks.glob("*.bin"))
-                assert 0 < cached <= 32 * 1024 * 1024 + 4096
+                cache_budget = 128 * 1024 * 1024 + 32 * 4096
+                print(f"Drive committed cache after idle maintenance: {cached} bytes (budget {cache_budget})", flush=True)
+                assert 0 < cached <= cache_budget, f"Committed cache {cached} exceeds budget {cache_budget} or was fully removed"
                 checks["idle maintenance bounds committed read blocks and keeps pending writes"] = True
                 checks["idle maintenance preserves authorization and unavailable TDLib cache"] = True
                 with sqlite3.connect(data / "shares.db") as db:

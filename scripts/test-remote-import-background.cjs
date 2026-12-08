@@ -6,6 +6,19 @@ const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
 const appRequire = createRequire(path.join(root, 'app/package.json'));
 const ts = appRequire('typescript');
+const previousWindow = global.window;
+global.window = {
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {},
+  setTimeout: (...args) => setTimeout(...args),
+  clearTimeout: id => clearTimeout(id),
+  setInterval: (...args) => setInterval(...args),
+  clearInterval: id => clearInterval(id),
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  navigator: { onLine: true },
+};
+
 const modalFile = path.join(root, 'app/src/components/desktop/dashboard/RemoteUploadModal.tsx');
 const queueFile = path.join(root, 'app/src/components/desktop/dashboard/RemoteImportQueue.tsx');
 const cases = [];

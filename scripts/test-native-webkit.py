@@ -34,6 +34,22 @@ def finish(report):
     print(json.dumps(result), flush=True)
     Gtk.main_quit()
 
+def timeout_diagnostics(view, task, *_):
+    try:
+        value = view.run_javascript_finish(task).get_js_value().to_string()
+        diagnostics = json.loads(value) if value else None
+    except Exception as error:
+        diagnostics = {"diagnostic_error": str(error)}
+    finish({"pass": False, "error": "Native page timed out", "diagnostics": diagnostics})
+
+def on_load_changed(view, event):
+    print(json.dumps({"webkit_load_event": int(event), "uri": view.get_uri()}), flush=True)
+
+
+def on_load_failed(view, event, uri, error):
+    print(json.dumps({"webkit_load_failed": uri, "error": str(error)}), flush=True)
+    return False
+
 def evaluated(view, task, *_):
     global pending, result
     pending = False
@@ -55,7 +71,11 @@ def poll():
     return True
 
 GLib.timeout_add(200, poll)
-GLib.timeout_add_seconds(90, lambda: (finish({**result, "pass": False, "error": "Native page timed out"}), False)[1])
+GLib.timeout_add_seconds(35, lambda: (view.run_javascript(
+    "JSON.stringify({readyState:document.readyState,href:location.href,title:document.title,body:document.body?.innerText?.slice(0,1500),report:window.__qaReport})",
+    None, timeout_diagnostics, None), False)[1])
+view.connect("load-changed", on_load_changed)
+view.connect("load-failed", on_load_failed)
 window.show_all()
 if sys.argv[1].startswith(("http://", "https://")):
     view.load_uri(sys.argv[1])

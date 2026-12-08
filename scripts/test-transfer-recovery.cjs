@@ -9,6 +9,19 @@ const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
 const appRequire = createRequire(path.join(root, 'app/package.json'));
 const ts = appRequire('typescript');
+const previousWindow = global.window;
+global.window = {
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {},
+  setTimeout: (...args) => setTimeout(...args),
+  clearTimeout: id => clearTimeout(id),
+  setInterval: (...args) => setInterval(...args),
+  clearInterval: id => clearInterval(id),
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  navigator: { onLine: true },
+};
+
 const fixtures = fs.mkdtempSync(path.join(os.tmpdir(), 'tera-transfer-recovery-'));
 const sql = `
 import json, sqlite3, sys
@@ -170,8 +183,12 @@ function makeHarness(kind, backend, store = legacyStore(), concurrency = 1) {
   let cursor = 0, dirty = true, result, mounted = true, now = 0, timerId = 0;
   const oldWindow = global.window;
   global.window = {
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
     setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
   };
   function changed(a, b) { return !a || !b || a.length !== b.length || a.some((value, i) => !Object.is(value, b[i])); }
   const react = {
@@ -1483,7 +1500,7 @@ test('dismissing or clearing downloads removes their own partial files', () =>
     await h.flush();
     backend.complete(item.id, null, null); await h.flush();
     h.state.dismissItem(item.id); await h.flush();
-    assert.deepEqual(backend.partialCleanups, [{ transferId: item.id, destination: item.savePath }]);
+    assert.deepEqual(backend.partialCleanups, [{ transferId: item.id, messageId: 21, destination: item.savePath }]);
 
     h.state.queueDownload(22, 'cancelled.mkv', null); await h.flush();
     const cancelled = h.queue[0];

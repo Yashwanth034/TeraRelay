@@ -373,14 +373,16 @@ test('individual uploads and expanded folder contents each own an inner scroll r
     'The eleventh individual upload is missing from the rendered scroll list');
   assert.match(css, /\.tr-upload-transfer-list\s*\{[^}]*max-height:[^}]*overflow-y:\s*scroll/,
     'Individual upload list must have its own bounded vertical scroller');
-  assert.match(css, /\.tr-upload-transfer-list::-webkit-scrollbar\s*\{[^}]*width:\s*10px/,
-    'Individual upload scrollbar must have a visible track width');
+  assert.match(css, /\.tr-upload-transfer-list::-webkit-scrollbar\s*\{[^}]*width:\s*var\(--tr-scrollbar-size\)/,
+    'Individual upload scrollbar must use the shared visible scrollbar token');
+  assert.match(css, /--tr-scrollbar-size:\s*6px/,
+    'Shared scrollbar token must resolve to a visible width');
   assert.ok(folder.includes("className={scrollActive ? 'tr-folder-contents-scroll' : undefined}"),
     'Expanded folder files must keep their independent scroll container');
   assert.match(css, /\.tr-folder-contents-scroll\s*\{[^}]*max-height:[^}]*overflow-y:\s*scroll/,
     'Folder contents must have a separately bounded vertical scroller');
-  assert.match(css, /\.tr-folder-contents-scroll::-webkit-scrollbar\s*\{[^}]*width:\s*10px/,
-    'Folder contents scrollbar must have a visible track width');
+  assert.match(css, /\.tr-folder-contents-scroll::-webkit-scrollbar\s*\{[^}]*width:\s*var\(--tr-scrollbar-size\)/,
+    'Folder contents scrollbar must use the shared visible scrollbar token');
   assert.match(css, /\.tr-folder-contents-scroll::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-telegram-subtext\)/,
     'Folder contents scrollbar thumb must be visibly distinguishable');
 });
@@ -530,251 +532,146 @@ test('channel folder tree preserves nested folders, empty folders and file total
   assert.equal(tree.looseFiles.length, 2, 'Unmapped and unsafe paths must remain at channel root');
 });
 
-test('adaptive video player exposes named modal controls and protects native widget keys', () => {
-  const playerLoad = loader({
-    '../../../hooks/useAdaptiveStreaming': {
-      useAdaptiveStreaming: () => ({
-        videoRef: { current: null }, phase: 'loading', error: null,
-        tracks: [], loadProgress: 10, currentQuality: 'original', setQuality() {},
-        adaptiveMode: false, setAdaptiveMode() {}, measuredKbps: 0,
-        useFallback: true, fallbackUrl: 'http://localhost/fixture.mp4', abort() {},
-      }),
+function createExternalVideoDialogHarness() {
+  const hookState = [];
+  const effects = [];
+  let cursor = 0;
+  let dirty = false;
+  const calls = [];
+  const toasts = [];
+  const fakeReact = {
+    ...React,
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in hookState)) hookState[index] = typeof initial === 'function' ? initial() : initial;
+      return [hookState[index], value => {
+        hookState[index] = typeof value === 'function' ? value(hookState[index]) : value;
+        dirty = true;
+      }];
     },
+    useEffect(effect) { effects.push(effect); },
+  };
+  const invoke = async (name, args) => {
+    calls.push({ name, args });
+    if (name === 'cmd_list_external_video_players') return [
+      { id: 'vlc', name: 'VLC' }, { id: 'mpv', name: 'MPV' },
+    ];
+    if (name === 'cmd_list_open_with_video_apps') return [
+      { id: 'celluloid', name: 'Celluloid' },
+    ];
+    return null;
+  };
+  const loadDialog = loader({
+    react: fakeReact,
+    '@tauri-apps/api/core': { invoke },
+    sonner: { toast: Object.fromEntries(['success', 'error'].map(level => [level, message => toasts.push({ level, message })])) },
   });
-  const player = playerLoad(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx')).AdaptiveMediaPlayer;
-  const html = renderToStaticMarkup(React.createElement(player, {
-    file: { id: 1, name: 'qa-accessible.mp4', size: 123, type: 'video' },
-    activeFolderId: null, streamUrl: 'http://localhost/fixture.mp4', onClose() {},
-  }));
-  assert.ok(html.includes('role="dialog"') && html.includes('aria-modal="true"'));
-  assert.ok(html.includes('Video player: qa-accessible.mp4'), 'Dialog has no file-scoped accessible name');
-  assert.ok(html.includes('aria-label="Close video player"'));
-  assert.ok(html.includes('aria-label="Enter fullscreen"'));
-  assert.ok(html.includes('aria-label="Video: qa-accessible.mp4"'));
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx'), 'utf8');
-  assert.ok(source.includes("target?.tagName === 'SELECT'"), 'Arrow navigation still steals select controls');
-  assert.ok(source.includes("e.key === ' '"), 'Native button spacebar handling is unverified');
-  assert.ok(source.includes("event.key !== 'Tab'"), 'Modal focus trap is missing');
-  assert.ok(source.includes('previous.isConnected) previous.focus()'), 'Dialog does not restore prior focus');
+  const Dialog = loadDialog(path.join(root, 'app/src/components/desktop/dashboard/ExternalVideoPlayerDialog.tsx')).ExternalVideoPlayerDialog;
+  const props = { file: { id: 71, name: 'fixture.mkv', size: 1234, type: 'video' }, folderId: 42, onClose() { closed++; } };
+  let closed = 0;
+  let tree;
+  function render() {
+    cursor = 0;
+    effects.length = 0;
+    tree = Dialog(props);
+    dirty = false;
+    return tree;
+  }
+  function collect(node, result = []) {
+    if (Array.isArray(node)) { for (const child of node) collect(child, result); return result; }
+    if (!node || typeof node !== 'object') return result;
+    if (node.type === 'button') result.push(node);
+    collect(node.props?.children, result);
+    return result;
+  }
+  function button(label) {
+    return collect(tree).find(node => {
+      const text = flatten(node.props.children);
+      return text.includes(label);
+    });
+  }
+  function flatten(node) {
+    if (Array.isArray(node)) return node.map(flatten).join(' ');
+    if (node === null || node === undefined || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    return flatten(node.props?.children);
+  }
+  return {
+    calls, toasts, render, effects, button, get tree() { return tree; },
+    get closed() { return closed; }, get dirty() { return dirty; },
+    async flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); },
+  };
+}
+
+test('current video preview routes split MKV files to the external player chooser', () => {
+  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/DesktopDashboard.tsx'), 'utf8');
+  assert.ok(source.includes("import { ExternalVideoPlayerDialog } from './dashboard/ExternalVideoPlayerDialog'"));
+  assert.ok(source.includes('setExternalVideoFile(file)'));
+  assert.ok(source.includes('setPlayingFile(null)'));
+  assert.ok(source.includes('externalVideoFile &&'));
 });
 
-test('multipart video opens the actual preview handler', () => {
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/DesktopDashboard.tsx'), 'utf8');
-  const ast = ts.createSourceFile('Dashboard.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let initializer;
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'handlePreview') initializer = node.initializer.getText(ast);
-    ts.forEachChild(node, visit);
+test('external video chooser sorts MPV first and hands the selected file to native playback', async () => {
+  const previousWindow = global.window;
+  const listeners = new Map();
+  global.window = { addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) };
+  try {
+    const h = createExternalVideoDialogHarness();
+    h.render();
+    for (const effect of h.effects) effect();
+    await h.flush();
+    h.render();
+    const buttons = h.button('MPV');
+    assert.ok(buttons, 'MPV was not offered by the native player chooser');
+    assert.ok(h.button('VLC'), 'VLC was not offered');
+    const mpv = h.button('MPV');
+    await mpv.props.onClick();
+    const open = h.calls.find(call => call.name === 'cmd_open_video_in_external_player');
+    assert.deepEqual(open.args, { playerId: 'mpv', messageId: 71, folderId: 42 });
+    assert.equal(h.closed, 1, 'Successful native player handoff did not close the chooser');
+    assert.ok(h.toasts.some(item => item.level === 'success'));
+  } finally {
+    if (previousWindow === undefined) delete global.window; else global.window = previousWindow;
   }
-  visit(ast);
-  const state = {};
-  const file = { id: 7, name: 'fixture.mkv', size: 123, type: 'video', is_split: true };
-  const context = {
-    ...utils, displayedFiles: [file], toast: { info() {} },
-    ...Object.fromEntries(['PreviewContextFiles','PreviewContextIndex','ArchiveViewFile','PreviewFile','PlayingFile','PdfFile'].map(name => ['set' + name, value => { state[name] = value; }])),
-  };
-  const js = ts.transpileModule('const preview = ' + initializer + '; preview;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(js, context)(file);
-  assert.equal(state.PlayingFile?.id, 7, 'Split video was blocked instead of opening the player');
 });
-test('native fallback is not obstructed by an inactive MP4 parser error', () => {
-  const playerLoad = loader({
-    '../../../hooks/useAdaptiveStreaming': {
-      useAdaptiveStreaming: () => ({
-        videoRef: { current: null }, phase: 'error', error: 'fixture parser failed',
-        tracks: [], loadProgress: 0, currentQuality: 'original', setQuality() {},
-        adaptiveMode: false, setAdaptiveMode() {}, measuredKbps: 0,
-        useFallback: true, fallbackUrl: 'http://localhost/fixture.mp4', abort() {},
-      }),
-    },
-  });
-  const player = playerLoad(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx')).AdaptiveMediaPlayer;
-  const html = renderToStaticMarkup(React.createElement(player, {
-    file: { id: 1, name: 'fixture.mp4', size: 123, type: 'video' },
-    activeFolderId: null, streamUrl: 'http://localhost/fixture.mp4', onClose() {},
-  }));
-  assert.ok(html.includes('<video'), 'Native playback element missing');
-  assert.ok(!html.includes('Playback Error'), 'Parser error competes with the active native video');
+
+test('external video chooser exposes registered-app fallback and Escape dismissal', () => {
+  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/ExternalVideoPlayerDialog.tsx'), 'utf8');
+  assert.ok(source.includes("if (event.key === 'Escape')"), 'External video chooser does not close on Escape');
+  assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Open with does not query registered desktop applications');
+  assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Open with does not hand the selected application to the native backend');
+  assert.ok(source.includes('Choose another installed video player'), 'Open with action has no accessible helper text');
 });
-test('video keys are owned by the adaptive player; audio navigation remains available', () => {
-  for (const [name, expected] of [['fixture.mp4', 0], ['fixture.mp3', 1]]) {
-    const effects = [], listeners = [];
+
+test('audio MediaPlayer retains its own navigation and native playback shortcuts', () => {
+  const previousWindow = global.window;
+  const previousDocument = global.document;
+  const listeners = [];
+  const audio = { muted: false, paused: true, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; } };
+  global.window = { addEventListener: (name, fn) => { if (name === 'keydown') listeners.push(fn); }, removeEventListener() {} };
+  global.document = { querySelector: selector => selector === 'audio' ? audio : null, fullscreenElement: null, exitFullscreen: async () => {} };
+  try {
+    const effects = [];
     const fakeReact = {
       ...React,
-      useState: value => [typeof value === 'function' ? value() : value, () => {}],
-      useRef: value => ({ current: value }),
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: fn => effects.push(fn),
+      useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+      useRef: initial => ({ current: initial }),
+      useEffect: effect => effects.push(effect),
+      useCallback: fn => fn,
     };
-    global.window = { addEventListener: (event, fn) => { if (event === 'keydown') listeners.push(fn); }, removeEventListener() {} };
-    const playerLoad = loader({ react: fakeReact });
-    const player = playerLoad(path.join(root, 'app/src/components/desktop/dashboard/MediaPlayer.tsx')).MediaPlayer;
-    player({ file: { id: 1, name, size: 1, type: 'file' }, onClose() {}, activeFolderId: null });
-    for (const effect of effects) effect();
-    assert.equal(listeners.length, expected, name + ' has an unexpected parent keyboard handler');
-  }
-  delete global.window;
-});
-
-test('stream source changes recompute native fallback without freezing the first container', () => {
-  const cells = [];
-  let cursor = 0;
-  const fakeReact = { ...React,
-    useRef: value => { const i = cursor++; return cells[i] ??= { current: value }; },
-    useState: value => { const i = cursor++; if (!(i in cells)) cells[i] = typeof value === 'function' ? value() : value; return [cells[i], next => { cells[i] = typeof next === 'function' ? next(cells[i]) : next; }]; },
-    useMemo: fn => fn(), useCallback: fn => fn, useEffect() {},
-  };
-  const previous = global.MediaSource;
-  global.MediaSource = { isTypeSupported: () => true };
-  try {
-    const hookLoad = loader({ react: fakeReact, './useStreamingSettings': {
-      useStreamingSettings: () => ({ settings: { quality: 'original', adaptiveMode: false }, setQuality() {}, setAdaptiveMode() {} }),
-    } });
-    const hook = hookLoad(path.join(root, 'app/src/hooks/useAdaptiveStreaming.ts')).useAdaptiveStreaming;
-    assert.equal(hook('http://localhost/stream/1/7', 'fixture.mkv').useFallback, true);
-    cursor = 0;
-    assert.equal(hook('http://localhost/stream/1/8', 'fixture.mp4').useFallback, false);
-    cursor = 0;
-    assert.equal(hook('http://localhost/fmp4/8/output.mp4', 'fixture.mp4', undefined, true).useFallback, true, 'Growing remux must use native streaming');
-  } finally { global.MediaSource = previous; }
-});
-test('progressive MP4 cache warming skips small files rather than racing the native parser', () => {
-  const hook = loader()(path.join(root, 'app/src/hooks/useAdaptiveStreaming.ts'));
-  const select = hook.progressiveMoovWarmRange;
-  assert.equal(typeof select, 'function', 'progressive cache warm selector was not exported');
-  assert.equal(select(3_667_074), null,
-    'Generated 3.6MB MP4 should not spawn a second almost-full HTTP download');
-  assert.equal(select(6_291_456), null,
-    'A file no larger than 2x cache warm bytes does not benefit from prefetch');
-  assert.equal(select(0), null);
-  assert.equal(select(Number.NaN), null);
-  assert.equal(select(60_000_000), 'bytes=56854272-');
-});
-
-test('ordinary progressive MP4 gets native playback before remux', () => {
-  const effects = [], cleanups = [];
-  const parser = { stop() {}, flush() {} };
-  const previous = global.MediaSource;
-  global.MediaSource = { isTypeSupported: () => true };
-  let remuxRequests = 0;
-  try {
-    const fakeReact = { ...React,
-      useState: value => [typeof value === 'function' ? value() : value, () => {}],
-      useRef: value => ({ current: value }), useMemo: fn => fn(), useCallback: fn => fn,
-      useEffect: fn => effects.push(fn),
-    };
-    const hookLoad = loader({
-      react: fakeReact,
-      mp4box: { createFile: () => parser },
-      './useStreamingSettings': { useStreamingSettings: () => ({ settings: { quality: 'original', adaptiveMode: false }, setQuality() {}, setAdaptiveMode() {} }) },
-      './moovCache': { extractCacheKey: () => 'qa', getCachedMoov: () => new Promise(() => {}), setCachedMoov: async () => {} },
-    });
-    const hook = hookLoad(path.join(root, 'app/src/hooks/useAdaptiveStreaming.ts')).useAdaptiveStreaming;
-    hook('http://localhost/stream/1/7', 'fixture.mp4', () => { remuxRequests++; });
-    for (const effect of effects) { const cleanup = effect(); if (cleanup) cleanups.push(cleanup); }
-    parser.onReady({ tracks: [], duration: 10, timescale: 1, isFragmented: false });
-    assert.equal(remuxRequests, 0, 'A supported progressive file started remux before native playback');
+    const player = loader({ react: fakeReact })(path.join(root, 'app/src/components/desktop/dashboard/MediaPlayer.tsx')).MediaPlayer;
+    let next = 0, previous = 0, closed = 0;
+    player({ file: { id: 2, name: 'fixture.mp3', size: 123, type: 'audio' }, activeFolderId: 42, onNext: () => next++, onPrev: () => previous++, onClose: () => closed++ });
+    effects.forEach(effect => effect());
+    const key = key => listeners.at(-1)({ key, target: { tagName: 'DIV', isContentEditable: false }, preventDefault() {} });
+    key('ArrowRight'); key('j'); key('m'); key(' '); key('Escape');
+    assert.equal(next, 1); assert.equal(previous, 1); assert.equal(audio.muted, true);
+    assert.equal(audio.paused, false); assert.equal(closed, 1);
   } finally {
-    for (const cleanup of cleanups) cleanup();
-    global.MediaSource = previous;
+    if (previousWindow === undefined) delete global.window; else global.window = previousWindow;
+    if (previousDocument === undefined) delete global.document; else global.document = previousDocument;
   }
 });
-
-
-function remuxHarness(options = {}) {
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx'), 'utf8');
-  const ast = ts.createSourceFile('Player.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let callback;
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'handleProgressiveDetected') callback = node.initializer.arguments[0].getText(ast);
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  const state = { polls: 0, reloads: 0, url: null, error: null, autoPlay: true };
-  const context = {
-    file: { id: 7 }, activeFolderId: 1, fmp4RemuxingRef: { current: false },
-    clearMemoryMedia() { state.memoryCleared = true; },
-    transcodeCapsRef: { current: { available: true } }, remuxGenerationRef: { current: 0 },
-    selectedAudioStreamRef: { current: 2 }, streamBaseRef: { current: 'http://localhost' },
-    streamAuthRef: { current: 'qa' }, abortMseRef: { current() {} }, logRef: { current() {} },
-    streamSessionRef: { current: { id: 'qa-session', key: '1_7', ready: Promise.resolve() } },
-    savedTimeRef: { current: 0 }, remuxWindowRef: { current: { start: 0, complete: false, key: null } },
-    pendingSeekRef: { current: null }, nativePlaybackStartedRef: { current: true },
-    nativeUserPauseRef: { current: !!options.paused },
-    nativeCompletedRetryRef: { current: 0 }, setMovieTime() {},
-    setNativeDecoderRevision: () => { state.decoderRevisionReset = true; },
-    fallbackVideoRef: { current: {
-      currentTime: 3.5, paused: !!options.paused,
-      pause() { state.oldPaused = true; },
-      removeAttribute(name) { if (name === 'src') state.oldSrcDetached = true; },
-      load() { state.oldDecoderUnloaded = true; },
-    } },
-    setFmp4Remuxing() {}, setFmp4RemuxError: value => { state.error = value; },
-    setNativeAutoPlay: value => { state.autoPlay = value; },
-    setFmp4StreamUrl: value => { state.url = value; }, setRestartNonce: () => { state.reloads++; },
-    shouldResumeAfterRemuxFinish: load(path.join(root,
-      'app/src/components/desktop/dashboard/playbackTimeline.tsx')).shouldResumeAfterRemuxFinish,
-    describePlaybackError: load(path.join(root,
-      'app/src/components/desktop/dashboard/playbackTimeline.tsx')).describePlaybackError,
-    buildAuthenticatedRemuxUrl: load(path.join(root,
-      'app/src/components/desktop/dashboard/playbackTimeline.tsx')).buildAuthenticatedRemuxUrl,
-    setTimeout: callback => { callback(); return 1; },
-    invoke: async name => {
-      if (name === 'cmd_prepare_fmp4_stream') return { status: 'processing', url: '/fmp4/qa/output.mp4', output_file_key: 'qa' };
-      state.polls++;
-      return options.status ? options.status(state.polls, context) : { status: 'ready', error: null, complete: state.polls > 1 };
-    },
-  };
-  const js = ts.transpileModule('const prepare = ' + callback + '; prepare;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const start = vm.runInNewContext(js, context);
-  return { state, context, start };
-}
-test('early remux playback keeps polling and switches to final seekable output', async () => {
-  const { state, context, start } = remuxHarness();
-  start();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(state.polls, 2, 'First playable fragment was confused with final completion');
-  assert.ok(state.url.includes('/fmp4/qa/output.mp4'));
-  assert.equal(state.reloads, 2, 'Final ranged source did not replace the growing source');
-  assert.equal(state.oldPaused, true, 'Growing source was not paused before completed source startup');
-  assert.equal(state.oldSrcDetached, true, 'Growing source URI was not detached before replacement');
-  assert.equal(state.oldDecoderUnloaded, true, 'Growing decoder was left active alongside completed decoder');
-  assert.equal(context.savedTimeRef.current, 3.5, 'Completion reload lost playback position');
-  assert.equal(context.fmp4RemuxingRef.current, false);
-});
-test('healthy partial playback waits beyond the startup timeout for the final file', async () => {
-  const { state, start } = remuxHarness({ status: poll =>
-    poll === 1 || poll === 605 ? { status: 'ready', complete: poll === 605, error: null }
-      : { status: 'processing', complete: false, error: null },
-  });
-  start();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(state.polls, 605, 'Completion polling stopped during healthy playback');
-  assert.equal(state.error, null);
-  assert.equal(state.reloads, 2);
-});
-test('a source change during a remux status request discards the stale result', async () => {
-  let resolveStatus;
-  const { state, context, start } = remuxHarness({ status: () => new Promise(resolve => { resolveStatus = resolve; }) });
-  start();
-  await new Promise(resolve => setImmediate(resolve));
-  context.remuxGenerationRef.current++;
-  context.fmp4RemuxingRef.current = true; // The new source owns its active job.
-  resolveStatus({ status: 'ready', complete: true, error: null });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(state.url, null, 'Stale status replaced the newly selected source');
-  assert.equal(state.reloads, 0);
-  assert.equal(context.fmp4RemuxingRef.current, true, 'Stale job cleared the new job guard');
-});
-test('the final ranged-file transition preserves a user-paused video', async () => {
-  const { state, start } = remuxHarness({ paused: true });
-  start();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(state.reloads, 2);
-  assert.equal(state.autoPlay, false, 'Completion automatically resumed a paused video');
-});
-
 
 test('download progress shows confirmed bytes without an independent moving overlay', () => {
   const { DownloadQueue } = load(path.join(root, 'app/src/components/desktop/dashboard/DownloadQueue.tsx'));
@@ -785,155 +682,6 @@ test('download progress shows confirmed bytes without an independent moving over
   assert.ok(html.includes('width:10%'), 'Bar percentage disagrees with confirmed byte count');
   assert.ok(!html.includes('animate-progress-indeterminate'), 'Decorative animation advances independently of downloaded bytes');
 });
-test('unsupported EAC3 audio starts the compatibility fallback once FFmpeg is available', () => {
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx'), 'utf8');
-  const ast = ts.createSourceFile('Player.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let effect;
-  function visit(node) {
-    if (ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
-      && node.arguments[0].getText(ast).includes('audio/mp4; codecs="ec-3"')) effect = node.arguments[0].getText(ast);
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  assert.ok(effect, 'Known unsupported EAC3 audio can stay on a black native player');
-  const js = ts.transpileModule('const check = ' + effect + '; check;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  for (const [codec, canPlay, available, expected] of [
-    ['eac3', '', true, 1], ['eac3', 'probably', true, 0], ['aac', '', true, 0], ['eac3', '', false, 0],
-  ]) {
-    let attempts = 0;
-    const check = vm.runInNewContext(js, {
-      mediaTracks: { audio_tracks: [{ index: 1, codec }] }, selectedAudioStream: 1,
-      transcodeCapabilities: { available }, fallbackVideoRef: { current: { canPlayType: () => canPlay } },
-      fmp4StreamUrl: null, fmp4RemuxError: null, fmp4RemuxingRef: { current: false },
-      nativePhase: 'loading', playbackMode: 'original', useFallback: true,
-      handleProgressiveDetected: () => { attempts++; },
-    });
-    check();
-    assert.equal(attempts, expected, codec + ' compatibility fallback chose the wrong path');
-  }
-});
-
-
-test('native conversion failures are visible while the decoder is still loading', () => {
-  let stateIndex = 0;
-  const playerLoad = loader({
-    react: {
-      ...React,
-      useState(initial) {
-        // Two memory-recovery useState slots precede fMP4 error state.
-        if (stateIndex++ === 5) return ['fixture conversion failed', () => {}];
-        return React.useState(initial);
-      },
-    },
-    '../../../hooks/useAdaptiveStreaming': {
-      useAdaptiveStreaming: () => ({
-        videoRef: { current: null }, phase: 'error', error: 'inactive parser failure',
-        tracks: [], loadProgress: 0, currentQuality: 'original', setQuality() {},
-        adaptiveMode: false, setAdaptiveMode() {}, measuredKbps: 0,
-        useFallback: true, fallbackUrl: 'http://localhost/fixture.mkv', abort() {},
-      }),
-    },
-  });
-  const player = playerLoad(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx')).AdaptiveMediaPlayer;
-  const html = renderToStaticMarkup(React.createElement(player, {
-    file: { id: 7, name: 'fixture.mkv', size: 100, type: 'video' },
-    activeFolderId: 1, streamUrl: 'http://localhost/stream/1/7?token=qa', onClose() {},
-  }));
-  assert.ok(html.includes('Playback Error'), 'Failed conversion left an indefinitely black native player');
-  assert.ok(html.includes('fixture conversion failed'));
-  assert.ok(!html.includes('inactive parser failure'));
-});
-test('silent native startup recovers while playable and stale sources are left alone', () => {
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx'), 'utf8');
-  const ast = ts.createSourceFile('Player.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let effect;
-  function visit(node) {
-    if (ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect') {
-      const body = node.arguments[0].getText(ast);
-      if (body.includes('setTimeout') && body.includes('readyState') && body.includes('fallbackVideoRef'))
-        effect = body;
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  assert.ok(effect, 'Native startup has no recovery when a decoder never fires an error');
-  const js = ts.transpileModule('const check = ' + effect + '; check;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  for (const scenario of [
-    { name: 'silent stalled decoder', expected: 1 },
-    { name: 'already has a frame', readyState: 2, expected: 0 },
-    { name: 'already playing', phase: 'playing', expected: 0 },
-    { name: 'persistent stall after playback began', played: true, expected: 1 },
-    { name: 'brief buffering after playback began', played: true, advanced: true, expected: 0 },
-    { name: 'explicitly paused', paused: true, expected: 0 },
-    { name: 'source changed', stale: true, expected: 0 },
-    { name: 'HLS owns playback', mode: 'hls', expected: 0 },
-    { name: 'conversion active', converting: true, expected: 0 },
-    { name: 'FFmpeg unavailable', available: false, expected: 0, error: true },
-  ]) {
-    let timer, attempts = 0, error = null;
-    const generation = { current: 0 };
-    const context = {
-      useFallback: true, playbackMode: scenario.mode || 'original',
-      nativePhase: scenario.phase || 'loading', fmp4StreamUrl: null, fmp4RemuxError: null,
-      fmp4RemuxingRef: { current: !!scenario.converting }, remuxGenerationRef: generation,
-      transcodeCapabilities: { available: scenario.available !== false },
-      transcodeCapsRef: { current: { available: scenario.available !== false } },
-      fallbackVideoRef: { current: { readyState: scenario.readyState || 0, currentTime: 0, seeking: false } },
-      nativePlaybackStartedRef: { current: !!scenario.played },
-      nativeUserPauseRef: { current: !!scenario.paused },
-      HTMLMediaElement: { HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3 },
-      handleProgressiveDetected() { attempts++; },
-      logRef: { current() {} }, setNativePhase() {}, setNativeError(value) { error = value; },
-      setTimeout(callback) { timer = callback; return 1; }, clearTimeout() {},
-    };
-    vm.runInNewContext(js, context)();
-    if (scenario.stale) generation.current++;
-    if (scenario.advanced) context.fallbackVideoRef.current.currentTime += 1;
-    timer?.();
-    assert.equal(attempts, scenario.expected, scenario.name);
-    assert.equal(!!error, !!scenario.error, scenario.name + ' error');
-  }
-});
-
-test('native startup recovery remembers successful playback before later buffering', () => {
-  const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/AdaptiveMediaPlayer.tsx'), 'utf8');
-  const ast = ts.createSourceFile('Player.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let handler;
-  function visit(node) {
-    if (ts.isJsxAttribute(node) && node.name.getText(ast) === 'onPlaying')
-      handler = node.initializer.expression.getText(ast);
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  const nativePlaybackStartedRef = { current: false };
-  const js = ts.transpileModule('const played = ' + handler + '; played;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  vm.runInNewContext(js, { nativePlaybackStartedRef, setNativePhase() {} })();
-  assert.ok(nativePlaybackStartedRef.current, 'Later buffering is confused with never having started');
-});
-
-test('compatibility conversion releases the original network source before starting', async () => {
-  const { context, state, start } = remuxHarness();
-  let paused = false, removed = false, loaded = false;
-  context.fallbackVideoRef.current = {
-    currentTime: 0, paused: true,
-    pause() { paused = true; },
-    removeAttribute(name) { if (name === 'src') removed = true; },
-    load() { loaded = true; },
-  };
-  context.invoke = async () => {
-    assert.ok(paused && removed && loaded, 'Original video still competes for network while conversion starts');
-    assert.ok(!state.decoderRevisionReset, 'Decoder reset would remount the old video while conversion is starting');
-    throw new Error('fixture backend conversion failure');
-  };
-  start();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.ok(state.error?.includes('fixture backend conversion failure'));
-});
-
 test('version files expose explicit Add version and Manage versions actions', () => {
   const menuLoad = loader({
     'react-i18next': { useTranslation: () => ({ t: key => key }) },

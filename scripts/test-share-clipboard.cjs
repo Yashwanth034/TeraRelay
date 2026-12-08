@@ -93,7 +93,7 @@ test('source guards label copy buttons and share link inputs', () => {
   const desktop = fs.readFileSync(path.join(root, 'components/desktop/DesktopDashboard.tsx'), 'utf8');
   assert.ok(share.includes('htmlFor="tr-share-link-value"'));
   assert.ok(share.includes('id="tr-share-link-value"'));
-  assert.ok(share.includes("aria-label={copied ? 'Copied share link' : t('common.copy_share_link')}"));
+  assert.ok(share.includes("aria-label={copied ? 'Copied share link' : t('settings.copy_share_link')}"));
   assert.ok(share.includes('await copyToClipboard(link)'));
   assert.ok(share.includes('role="alert"'));
   assert.ok(desktop.includes('await copyToClipboard(link)'));

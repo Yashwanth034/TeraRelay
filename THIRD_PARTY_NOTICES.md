@@ -14,13 +14,12 @@ This document is a release-maintenance summary. The exact resolved versions are 
 | Actix Web ecosystem | local HTTP services | MIT / Apache-2.0 |
 | Tokio | async runtime | MIT |
 | reqwest / rustls | networking and TLS | MIT / Apache-2.0 family |
-| hls.js | HLS playback | Apache-2.0 |
 | LibVLC Android 3.7.8 | Native Android audio/video playback engine | LGPL-2.1 |
-| mp4box | MP4 processing | BSD-3-Clause |
 | mp4parse | MP4 parsing | MPL-2.0 |
 | Lucide React | icons | ISC |
 | qrcode.react | QR rendering | ISC |
 | i18next / react-i18next | localization | MIT |
+| i18next-cli | localization extraction tooling | MIT |
 | Framer Motion | UI animation | MIT |
 | SQLite Rust bindings | local application database | MIT / Apache-2.0 |
 | sevenz-rust2 | archive handling | Apache-2.0 |

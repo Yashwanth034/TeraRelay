@@ -98,10 +98,9 @@ jobs:
           scripts/test-bulk-share-accessibility.cjs
           scripts/test-share-clipboard.cjs
 
-      - name: Playback, batch import and mount recovery contract tests
+      - name: Video routing, batch import and mount recovery contract tests
         working-directory: .
         run: |
-          node scripts/test-playback-seeking.cjs
           node scripts/test-remote-import-ui.cjs
           node scripts/test-remote-import-batch.cjs
           node scripts/test-drive-mount-recovery.cjs
@@ -176,32 +175,23 @@ jobs:
       - name: Python worker syntax
         run: python3 -m py_compile src-tauri/src/tdlib_fast_worker.py
 
-  linux-webkit-media-e2e:
-    name: Real WebKitGTK player, seeking and audio-switch E2E
+  linux-webkit-video-dialog-e2e:
+    name: Real WebKitGTK external video-player selector E2E
     runs-on: ubuntu-22.04
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install isolated Linux WebKit media test runtime
+      - name: Install isolated Linux WebKit UI test runtime
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
             python3-gi \
             gir1.2-webkit2-4.1 \
+            gir1.2-gtk-3.0 \
             xvfb \
-            xauth \
-            ffmpeg \
-            gstreamer1.0-tools \
-            gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav \
-            gstreamer1.0-pulseaudio \
-            pulseaudio \
-            pulseaudio-utils
+            xauth
 
       - uses: actions/setup-node@v7
         with:
@@ -215,17 +205,9 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run actual WebKitGTK playback and seek E2E without bypassing sandbox
+      - name: Run real WebKitGTK external-player selection and native IPC E2E
         timeout-minutes: 10
-        run: |
-          # WebKit's GStreamer autoaudiosink requires a working audio device.
-          # A headless runner has no speakers, so provide a real PulseAudio
-          # null sink rather than skipping the playback/seek assertions.
-          pulseaudio --check || pulseaudio --start --exit-idle-time=-1
-          pactl load-module module-null-sink sink_name=terarelay_ci
-          pactl set-default-sink terarelay_ci
-          pactl info
-          node scripts/test-native-media.cjs
+        run: node scripts/test-native-video-dialog.cjs
 
   linux-native-drive-e2e:
     name: Real Linux FUSE, accessibility, recovery, cache and project E2E (synthetic QA)

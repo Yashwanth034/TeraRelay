@@ -157,9 +157,16 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib --no-run
-          reqwest_rlib="$(find target -type f -name 'libreqwest-*.rlib' -print -quit)"
-          test -n "$reqwest_rlib"
-          fixture_deps_dir="$(dirname "$(realpath "$reqwest_rlib")")"
+          rust_host="$(rustc -vV | sed -n 's/^host: //p')"
+          fixture_target="${CARGO_BUILD_TARGET:-$rust_host}"
+          fixture_deps_dir=""
+          for candidate in "target/$fixture_target/debug/deps" "target/debug/deps"; do
+            if [ -d "$candidate" ] && find "$candidate" -maxdepth 1 -type f -name 'libreqwest-*.rlib' -print -quit | grep -q .; then
+              fixture_deps_dir="$(realpath "$candidate")"
+              break
+            fi
+          done
+          test -n "$fixture_deps_dir"
           echo "TeraRelay native fixture dependency directory: $fixture_deps_dir"
           echo "TERARELAY_FIXTURE_DEPS_DIR=$fixture_deps_dir" >> "$GITHUB_ENV"
 

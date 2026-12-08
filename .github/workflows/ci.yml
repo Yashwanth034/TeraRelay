@@ -158,31 +158,11 @@ jobs:
           set -euo pipefail
           cargo test --locked --lib --no-run
           rust_host="$(rustc -vV | sed -n 's/^host: //p')"
-          fixture_target="${CARGO_BUILD_TARGET:-$rust_host}"
           cargo_target_dir="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-          fixture_deps_dir=""
-          for candidate in "$cargo_target_dir/$fixture_target/debug/deps" "$cargo_target_dir/debug/deps"; do
-            if [ -d "$candidate" ]; then
-              shopt -s nullglob
-              reqwest_rlibs=("$candidate"/libreqwest-*.rlib)
-              if ((${#reqwest_rlibs[@]})); then
-                fixture_deps_dir="$(realpath "$candidate")"
-                break
-              fi
-            fi
-          done
-          if [ -z "$fixture_deps_dir" ]; then
-            echo "Cargo target directory: $cargo_target_dir"
-            echo "Rust host target: $rust_host"
-            echo "Configured fixture target: $fixture_target"
-            echo "Available Cargo dependency directories:"
-            find "$cargo_target_dir" -type d -path '*/debug/deps' -print || true
-            echo "Available reqwest rlibs:"
-            find "$cargo_target_dir" -type f -name 'libreqwest-*.rlib' -print || true
-            exit 1
-          fi
-          echo "TeraRelay native fixture dependency directory: $fixture_deps_dir"
-          echo "TERARELAY_FIXTURE_DEPS_DIR=$fixture_deps_dir" >> "$GITHUB_ENV"
+          test -d "$cargo_target_dir"
+          echo "TeraRelay Rust host target: $rust_host"
+          echo "TeraRelay Cargo target directory: $cargo_target_dir"
+          echo "TERARELAY_FIXTURE_TARGET_DIR=$cargo_target_dir" >> "$GITHUB_ENV"
 
       - name: Native HTTP range, V2 cache and pending-read integrity fixtures
         timeout-minutes: 3

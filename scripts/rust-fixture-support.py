@@ -24,40 +24,35 @@ def load_linux_rust_dependencies(cargo_root: Path, names: list[str]):
     )
     metadata_json = json.loads(metadata.stdout)
     target = Path(metadata_json["target_directory"])
-    explicit_deps = os.environ.get("TERARELAY_FIXTURE_DEPS_DIR")
-    if explicit_deps:
-        # CI passes the exact directory containing the rlib discovered by the
-        # preceding build step. This avoids assuming Cargo's target root is
-        # identical across workflow working directories.
-        deps = Path(explicit_deps).expanduser().resolve()
-        if not deps.is_dir():
-            raise RuntimeError(
-                f"CI-provided Rust fixture dependency directory does not exist: {deps}"
-            )
-    else:
-        rustc = subprocess.run(
-            ["rustc", "-vV"], capture_output=True, check=True, text=True
-        )
-        host = next(
-            (line.partition(": ")[2] for line in rustc.stdout.splitlines() if line.startswith("host: ")),
-            None,
-        )
-        if not host:
-            raise RuntimeError("Could not determine the rustc host target triple")
-        triples = []
-        configured_target = os.environ.get("CARGO_BUILD_TARGET")
-        if configured_target:
-            triples.append(configured_target)
-        if host not in triples:
-            triples.append(host)
-        candidates = [target / triple / "debug" / "deps" for triple in triples]
-        candidates.append(target / "debug" / "deps")
-        deps = next((path for path in candidates if path.is_dir()), None)
-        if deps is None:
-            checked = ", ".join(str(path) for path in candidates)
-            raise RuntimeError(
-                f"Compile Linux Rust test dependencies first; checked Cargo host paths: {checked}"
-            )
+    explicit_target = os.environ.get("TERARELAY_FIXTURE_TARGET_DIR")
+    if explicit_target:
+        target = Path(explicit_target).expanduser().resolve()
+    if not target.is_dir():
+        raise RuntimeError(f"Cargo target directory does not exist: {target}")
+
+    rustc = subprocess.run(
+        ["rustc", "-vV"], capture_output=True, check=True, text=True
+    )
+    host = next(
+        (line.partition(": ")[2] for line in rustc.stdout.splitlines() if line.startswith("host: ")),
+        None,
+    )
+    if not host:
+        raise RuntimeError("Could not determine the rustc host target triple")
+
+    triples = []
+    configured_target = os.environ.get("CARGO_BUILD_TARGET")
+    if configured_target:
+        triples.append(configured_target)
+    if host not in triples:
+        triples.append(host)
+
+    search_roots = [target / triple / "debug" for triple in triples]
+    search_roots.append(target / "debug")
+    search_roots = list(dict.fromkeys(path for path in search_roots if path.is_dir()))
+    if not search_roots:
+        checked = ", ".join(str(target / triple / "debug") for triple in triples)
+        raise RuntimeError(f"Cargo host build directories do not exist; checked: {checked}")
 
     packages = {package["id"]: package for package in metadata_json["packages"]}
     root_node = next(
@@ -70,20 +65,47 @@ def load_linux_rust_dependencies(cargo_root: Path, names: list[str]):
         if dependency["name"] in names
     }
 
+    fingerprint_files = {}
+    artifact_dirs = set()
+    libraries_by_name = {name: [] for name in names}
+    for search_root in search_roots:
+        for fingerprint in search_root.rglob("*.d"):
+            fingerprint_files.setdefault(fingerprint.name, []).append(fingerprint)
+        for pattern in ("*.rlib", "*.rmeta", "*.so"):
+            for artifact in search_root.rglob(pattern):
+                artifact_dirs.add(artifact.parent)
+                if artifact.suffix == ".rlib":
+                    for name in names:
+                        if artifact.name.startswith(f"lib{name}-"):
+                            libraries_by_name[name].append(artifact)
+
     externs = []
     for name in names:
         version = versions.get(name)
         if not version:
             raise RuntimeError(f"Could not resolve the app's locked {name} dependency")
         matches = []
-        for library in deps.glob(f"lib{name}-*.rlib"):
-            fingerprint = deps / f"{library.stem[3:]}.d"
-            if fingerprint.is_file() and f"/{name}-{version}/" in fingerprint.read_text(errors="ignore"):
-                matches.append(library)
+        for library in libraries_by_name[name]:
+            fingerprint_name = f"{library.stem[3:]}.d"
+            for fingerprint in fingerprint_files.get(fingerprint_name, []):
+                content = fingerprint.read_text(errors="ignore")
+                if f"/{name}-{version}/" in content:
+                    matches.append(library)
+                    break
         matches.sort(key=lambda path: path.stat().st_mtime, reverse=True)
         if not matches:
-            raise RuntimeError(f"Compile the app's locked {name} {version} host dependency first")
+            candidates = ", ".join(str(path) for path in libraries_by_name[name][:6])
+            raise RuntimeError(
+                f"Could not find the app's locked {name} {version} host rlib "
+                f"with a matching Cargo fingerprint under {target}. "
+                f"Candidate libraries: {candidates or 'none'}"
+            )
         externs.extend(["--extern", f"{name}={matches[0]}"])
 
-    externs.extend(["-L", f"dependency={deps}"])
-    return deps, externs
+    search_dirs = sorted(artifact_dirs, key=str)
+    if not search_dirs:
+        raise RuntimeError(f"No Rust dependency artifact directories found under {target}")
+    for directory in search_dirs:
+        externs.extend(["-L", f"dependency={directory}"])
+
+    return search_dirs[0], externs

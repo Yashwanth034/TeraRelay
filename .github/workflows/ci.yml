@@ -155,8 +155,13 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
+          set -euo pipefail
           cargo test --locked --lib --no-run
-          test -n "$(find target -type f -name 'libreqwest-*.rlib' -print -quit)"
+          reqwest_rlib="$(find target -type f -name 'libreqwest-*.rlib' -print -quit)"
+          test -n "$reqwest_rlib"
+          fixture_deps_dir="$(dirname "$(realpath "$reqwest_rlib")")"
+          echo "TeraRelay native fixture dependency directory: $fixture_deps_dir"
+          echo "TERARELAY_FIXTURE_DEPS_DIR=$fixture_deps_dir" >> "$GITHUB_ENV"
 
       - name: Native HTTP range, V2 cache and pending-read integrity fixtures
         timeout-minutes: 3

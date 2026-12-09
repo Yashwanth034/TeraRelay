@@ -9074,9 +9074,17 @@ mod folder_upload_manifest_tests {
         std::fs::write(&inside_file, b"episode").unwrap();
         std::fs::write(&outside_file, b"outside").unwrap();
 
-        let root_path = root.to_string_lossy().into_owned();
-        let inside_path = inside_file.to_string_lossy().into_owned();
-        let outside_path = outside_file.to_string_lossy().into_owned();
+        let root_path = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let inside_path = inside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let outside_path = outside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         validate_folder_upload_source(&inside_path, &root_path)
             .await

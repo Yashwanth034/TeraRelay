@@ -36,6 +36,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub struct DriveMountStatus {
     pub supported: bool,
     pub mounted: bool,
+    pub mounting: bool,
     pub native_recovery: bool,
     pub automatic_upload_recovery: bool,
     pub mount_point: Option<String>,
@@ -1520,6 +1521,7 @@ impl DriveMountState {
         DriveMountStatus {
             supported: desktop,
             mounted,
+            mounting: self.inner.mounting.load(Ordering::SeqCst),
             native_recovery: self.inner.native_recovery_running.load(Ordering::SeqCst),
             automatic_upload_recovery: {
                 #[cfg(target_os = "linux")]
@@ -1589,7 +1591,9 @@ mod desktop {
     use std::os::windows::fs::{FileExt as WindowsFileExt, OpenOptionsExt};
     #[cfg(target_os = "linux")]
     use std::process::Command;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::UNIX_EPOCH;
     #[cfg(target_os = "linux")]
     use std::time::{Instant, SystemTime};
 
@@ -5172,12 +5176,18 @@ mod desktop {
             if end < start {
                 return Ok(Vec::new());
             }
+            let recovery_query = if cfg!(target_os = "windows") {
+                "&invalidateOnError=true"
+            } else {
+                ""
+            };
             let url = format!(
-                "http://127.0.0.1:{}/stream/{}/{}?token={}",
+                "http://127.0.0.1:{}/stream/{}/{}?token={}{}",
                 self.stream_port,
                 file.backing_channel_id,
                 file.first_message_id,
-                urlencoding::encode(&self.stream_token)
+                urlencoding::encode(&self.stream_token),
+                recovery_query
             );
             self.fetch_loopback_range(&url, start, end)
         }
@@ -5321,12 +5331,18 @@ mod desktop {
                         .checked_add(block.ciphertext_size)
                         .and_then(|value| value.checked_sub(1))
                         .ok_or_else(|| "Drive V2 byte range overflow".to_string())?;
+                    let recovery_query = if cfg!(target_os = "windows") {
+                        "&invalidateOnError=true"
+                    } else {
+                        ""
+                    };
                     let url = format!(
-                        "http://127.0.0.1:{}/stream/{}/{}?token={}",
+                        "http://127.0.0.1:{}/stream/{}/{}?token={}{}",
                         self.stream_port,
                         part.backing_channel_id,
                         message_id,
-                        urlencoding::encode(&self.stream_token)
+                        urlencoding::encode(&self.stream_token),
+                        recovery_query
                     );
                     let bytes = self.fetch_loopback_range(&url, block.part_offset, range_end)?;
                     let actual_hash = format!("{:x}", Sha256::digest(&bytes));
@@ -13150,6 +13166,26 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 }
 
 #[cfg(target_os = "windows")]
+struct WindowsMountAttemptGuard<'a>(&'a AtomicBool);
+
+#[cfg(target_os = "windows")]
+impl<'a> WindowsMountAttemptGuard<'a> {
+    fn acquire(mounting: &'a AtomicBool) -> Option<Self> {
+        if mounting.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Self(mounting))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsMountAttemptGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_mount(
     app_handle: AppHandle,
@@ -13157,6 +13193,9 @@ pub fn cmd_drive_mount(
     db_pool: State<'_, DbConnection>,
     telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveMountStatus, String> {
+    let Some(_attempt) = WindowsMountAttemptGuard::acquire(&state.inner.mounting) else {
+        return Ok(state.status());
+    };
     let root = crate::drive_windows::connect(
         &app_handle,
         state.inner(),

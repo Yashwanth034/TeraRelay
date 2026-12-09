@@ -7,9 +7,9 @@ use crate::commands::TelegramState;
 use crate::db::DbConnection;
 use crate::drive_fs_core::{
     align_provider_read_range, decode_provider_identity, encode_provider_identity,
-    plan_offline_projection_recovery, provider_range_covers, windows_volume_target_path,
-    DriveFsCore, DriveFsError, DriveLocalProjectionRecord, DriveNodeId, DriveNodeKind,
-    DriveNodeMetadata, DriveOfflineProjectionAction, DriveProjectionRecord,
+    plan_offline_projection_recovery, provider_range_covers, validate_windows_path_component,
+    windows_volume_target_path, DriveFsCore, DriveFsError, DriveLocalProjectionRecord, DriveNodeId,
+    DriveNodeKind, DriveNodeMetadata, DriveOfflineProjectionAction, DriveProjectionRecord,
     MAX_PROVIDER_IDENTITY_BYTES,
 };
 use crate::drive_mount::{build_drive_fs_core, DriveMountState};
@@ -350,18 +350,92 @@ fn metadata_to_fs(item: &DriveNodeMetadata) -> CF_FS_METADATA {
     }
 }
 
-fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<(), String> {
+fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, String> {
+    validate_windows_path_component(&item.name).map_err(|error| error.to_string())?;
     let destination = parent.join(&item.name);
-    if destination.exists() {
-        // Never overwrite normal local data or dirty placeholders. For a clean
-        // same-identity file placeholder, however, continuity may have learned
-        // about a newer remote object at the same path. Refresh its metadata and
-        // invalidate any hydrated bytes so the next read cannot serve stale data.
-        if item.kind == DriveNodeKind::File {
-            refresh_remote_file_placeholder(&destination, item)?;
+    match std::fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            if !reparse {
+                // An ordinary local file/folder belongs to the user. Never merge
+                // remote content into it or replace it with a cloud placeholder.
+                log::warn!(
+                    "Skipping Windows Drive projection because a local item already occupies the path: {}",
+                    destination.display()
+                );
+                return Ok(false);
+            }
+            match is_cloud_placeholder(&destination) {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::warn!(
+                        "Skipping Windows Drive projection because a foreign reparse point occupies the path: {}",
+                        destination.display()
+                    );
+                    return Ok(false);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Skipping Windows Drive projection because the existing reparse point cannot be safely inspected ({}): {error}",
+                        destination.display()
+                    );
+                    return Ok(false);
+                }
+            }
+
+            let state = match placeholder_state(&destination) {
+                Ok(Some(state)) => state,
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    log::warn!(
+                        "Skipping Windows Drive projection because existing placeholder metadata is unavailable ({}): {error}",
+                        destination.display()
+                    );
+                    return Ok(false);
+                }
+            };
+            if state.identity != item.id || state.locally_dirty {
+                log::warn!(
+                    "Skipping Windows Drive projection because an existing placeholder has a different identity or local edits: {}",
+                    destination.display()
+                );
+                return Ok(false);
+            }
+
+            match item.kind {
+                DriveNodeKind::File => {
+                    if !metadata.is_file() {
+                        log::warn!(
+                            "Skipping Windows Drive file projection because the existing placeholder is not a file: {}",
+                            destination.display()
+                        );
+                        return Ok(false);
+                    }
+                    // Same identity and clean state: only now may the remote
+                    // metadata refresh/dehydration path run under an exclusive oplock.
+                    refresh_remote_file_placeholder(&destination, item)?;
+                }
+                DriveNodeKind::Directory => {
+                    if !metadata.is_dir() {
+                        log::warn!(
+                            "Skipping Windows Drive directory projection because the existing placeholder is not a directory: {}",
+                            destination.display()
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
         }
-        return Ok(());
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Could not inspect existing Windows Drive projection path {}: {error}",
+                destination.display()
+            ));
+        }
     }
+
     let name = wide(&item.name);
     let identity = encode_provider_identity(&item.id).map_err(|e| e.to_string())?;
     let mut info = CF_PLACEHOLDER_CREATE_INFO {
@@ -391,7 +465,8 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<(), Str
             "Could not create Windows Drive placeholder {}: {e}",
             item.name
         )
-    })
+    })?;
+    Ok(true)
 }
 
 fn project_remote_tree(
@@ -399,14 +474,66 @@ fn project_remote_tree(
     parent_id: &DriveNodeId,
     parent_path: &Path,
     depth: usize,
+    projected_items: &mut usize,
 ) -> Result<(), String> {
     if depth > 512 {
         return Err("Windows Drive metadata hierarchy is too deep".to_string());
     }
-    for item in core.list_directory(parent_id).map_err(|e| e.to_string())? {
-        create_placeholder(parent_path, &item)?;
+
+    let items = core
+        .list_directory(parent_id)
+        .map_err(|error| error.to_string())?;
+    let next_count = projected_items
+        .checked_add(items.len())
+        .ok_or_else(|| "Windows Drive projection item count overflow".to_string())?;
+    if next_count > WINDOWS_PROJECTION_MAX_ITEMS {
+        return Err(format!(
+            "Windows Drive projection exceeds the safety limit of {WINDOWS_PROJECTION_MAX_ITEMS} remote items"
+        ));
+    }
+    *projected_items = next_count;
+
+    let mut name_counts = HashMap::<String, usize>::new();
+    for item in &items {
+        if validate_windows_path_component(&item.name).is_ok() {
+            *name_counts.entry(item.name.to_lowercase()).or_default() += 1;
+        }
+    }
+
+    for item in items {
+        if let Err(error) = validate_windows_path_component(&item.name) {
+            log::warn!(
+                "Skipping Windows Drive item that cannot be represented in Explorer ({}): {error}",
+                item.name
+            );
+            continue;
+        }
+        if name_counts
+            .get(&item.name.to_lowercase())
+            .copied()
+            .unwrap_or_default()
+            > 1
+        {
+            log::warn!(
+                "Skipping case-colliding Windows Drive item; Windows directory names are case-insensitive: {}",
+                item.name
+            );
+            continue;
+        }
+        if item.kind == DriveNodeKind::Directory && !create_placeholder(parent_path, &item)? {
+            continue;
+        }
+        if item.kind == DriveNodeKind::File {
+            create_placeholder(parent_path, &item)?;
+        }
         if item.kind == DriveNodeKind::Directory {
-            project_remote_tree(core, &item.id, &parent_path.join(&item.name), depth + 1)?;
+            project_remote_tree(
+                core,
+                &item.id,
+                &parent_path.join(&item.name),
+                depth + 1,
+                projected_items,
+            )?;
         }
     }
     Ok(())
@@ -440,7 +567,6 @@ fn is_cloud_placeholder(path: &Path) -> Result<bool, String> {
 #[derive(Debug)]
 struct PlaceholderState {
     identity: DriveNodeId,
-    modified_data_size: i64,
     locally_dirty: bool,
 }
 
@@ -487,7 +613,6 @@ fn placeholder_state(path: &Path) -> Result<Option<PlaceholderState>, String> {
     let modified_data_size = info.ModifiedDataSize.max(0);
     Ok(Some(PlaceholderState {
         identity,
-        modified_data_size,
         // A zero-byte truncate can have no modified byte range while still being
         // a genuine local edit. InSyncState is therefore authoritative for
         // clean-vs-dirty, with ModifiedDataSize retained as a conservative guard.
@@ -942,14 +1067,7 @@ fn projection_path(root: &Path, components: &[String]) -> Result<PathBuf, String
     }
     let mut path = root.to_path_buf();
     for component in components {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.contains(['\\', '/'])
-            || component.contains('\0')
-        {
-            return Err("Windows Drive projection path contains an unsafe component".to_string());
-        }
+        validate_windows_path_component(component).map_err(|error| error.to_string())?;
         path.push(component);
     }
     ensure_safe_relative(root, &path)?;
@@ -1179,7 +1297,8 @@ pub(crate) fn reconcile_local_tree(
     walk_local(core, root, root, 0)?;
     // Before CfConnectSyncRoot there are no provider callbacks to suppress.
     prune_stale_placeholders(core, root, root, 0, None)?;
-    project_remote_tree(core, &DriveNodeId::Root, root, 0)?;
+    let mut projected_items = 0;
+    project_remote_tree(core, &DriveNodeId::Root, root, 0, &mut projected_items)?;
     save_projection_ledger(db_pool, &collect_remote_projection(core)?)
 }
 
@@ -1192,7 +1311,14 @@ fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), Stri
         0,
         Some(&context.provider_delete_suppression),
     )?;
-    project_remote_tree(&context.core, &DriveNodeId::Root, &context.root, 0)?;
+    let mut projected_items = 0;
+    project_remote_tree(
+        &context.core,
+        &DriveNodeId::Root,
+        &context.root,
+        0,
+        &mut projected_items,
+    )?;
     save_projection_ledger(&context.db_pool, &collect_remote_projection(&context.core)?)
 }
 
@@ -1764,5 +1890,110 @@ mod tests {
     #[test]
     fn filetime_epoch_conversion_is_stable() {
         assert_eq!(filetime_from_unix_ms(0), 116_444_736_000_000_000);
+    }
+
+    #[test]
+    fn projection_path_accepts_nested_relative_components() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        let components = vec![
+            "Movies".to_string(),
+            "Season 1".to_string(),
+            "Episode 01.mkv".to_string(),
+        ];
+        assert_eq!(
+            projection_path(&root, &components).unwrap(),
+            root.join("Movies").join("Season 1").join("Episode 01.mkv")
+        );
+    }
+
+    #[test]
+    fn projection_path_rejects_empty_and_escaping_components() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        assert!(projection_path(&root, &[]).is_err());
+        for component in [
+            "",
+            ".",
+            "..",
+            r"nested\escape",
+            "nested/escape",
+            "bad\0name",
+        ] {
+            assert!(
+                projection_path(&root, &[component.to_string()]).is_err(),
+                "unsafe projection component was accepted: {component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn projection_path_rejects_windows_invalid_and_reserved_names() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        for component in [
+            "bad:name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "PRN",
+            "AUX.log",
+            "COM1.txt",
+            "COM9",
+            "LPT1.csv",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹.log",
+        ] {
+            assert!(
+                projection_path(&root, &[component.to_string()]).is_err(),
+                "Windows-invalid or reserved component was accepted: {component:?}"
+            );
+        }
+        assert!(projection_path(&root, &["x".repeat(256)]).is_err());
+    }
+
+    #[test]
+    fn projection_path_accepts_unicode_and_ordinary_punctuation() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        let component = "日本語 – O'Brien (2026) [1080p].mkv";
+        assert_eq!(
+            projection_path(&root, &[component.to_string()]).unwrap(),
+            root.join(component)
+        );
+    }
+
+    #[test]
+    fn relative_paths_stay_inside_the_registered_sync_root() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        let nested = root.join("Movies").join("movie.mkv");
+        assert_eq!(
+            ensure_safe_relative(&root, &nested).unwrap(),
+            PathBuf::from("Movies").join("movie.mkv")
+        );
+        assert!(ensure_safe_relative(&root, Path::new(r"C:\Users\Test\Outside")).is_err());
+        assert!(ensure_safe_relative(
+            &root,
+            Path::new(r"C:\Users\Test\TeraRelay Drive\..\Outside")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn relative_projection_components_preserve_nested_names() {
+        let root = PathBuf::from(r"C:\Users\Test\TeraRelay Drive");
+        let nested = root.join("Movies").join("Season 1");
+        assert_eq!(
+            relative_projection_components(&root, &nested).unwrap(),
+            vec!["Movies".to_string(), "Season 1".to_string()]
+        );
+        assert!(
+            relative_projection_components(&root, Path::new(r"C:\Users\Test\Outside")).is_err()
+        );
     }
 }

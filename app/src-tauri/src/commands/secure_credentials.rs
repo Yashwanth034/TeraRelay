@@ -9,18 +9,64 @@ const SERVICE_NAME: &str = "io.terarelay.desktop.telegram";
 const QA_KERNEL_SERVICE_NAME: &str = "io.terarelay.desktop.telegram.qa-kernel";
 const LEGACY_CONFIG_NAME: &str = "config.json";
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StoredTelegramApiCredentials {
     pub api_id: i32,
     pub api_hash: String,
+}
+
+impl std::fmt::Debug for StoredTelegramApiCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredTelegramApiCredentials")
+            .field("api_id", &self.api_id)
+            .field("api_hash", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SecureCredentialStatus {
     pub available: bool,
     pub has_credentials: bool,
+    pub built_in: bool,
     pub migrated: bool,
     pub api_id: Option<i32>,
+}
+
+fn parse_configured_api_credentials(
+    api_id: Option<&str>,
+    api_hash: Option<&str>,
+) -> Option<StoredTelegramApiCredentials> {
+    let api_id = api_id?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|value| *value > 0)?;
+    let api_hash = api_hash?.trim();
+    if api_hash.len() != 32 || !api_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    Some(StoredTelegramApiCredentials {
+        api_id,
+        api_hash: api_hash.to_ascii_lowercase(),
+    })
+}
+
+fn bundled_api_credentials() -> Option<StoredTelegramApiCredentials> {
+    parse_configured_api_credentials(
+        option_env!("TERARELAY_TELEGRAM_API_ID"),
+        option_env!("TERARELAY_TELEGRAM_API_HASH"),
+    )
+}
+
+fn select_api_credentials(
+    bundled: Option<StoredTelegramApiCredentials>,
+    secure: Option<StoredTelegramApiCredentials>,
+    legacy: Option<StoredTelegramApiCredentials>,
+) -> Option<StoredTelegramApiCredentials> {
+    bundled.or(secure).or(legacy)
 }
 
 fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -274,16 +320,21 @@ pub fn save_api_credentials(
 pub fn load_api_credentials(
     app: &tauri::AppHandle,
 ) -> Result<StoredTelegramApiCredentials, String> {
-    match read_secure(app) {
-        Ok(Some(credentials)) => return Ok(credentials),
-        Ok(None) => {}
-        Err(error) => {
-            log::warn!("Secure Telegram API credential lookup failed: {error}");
-        }
+    if let Some(credentials) = bundled_api_credentials() {
+        return Ok(credentials);
     }
 
-    parse_legacy_credentials(app)?.ok_or_else(|| {
-        "Saved Telegram API credentials are unavailable. Sign in to TeraRelay again.".to_string()
+    let secure = match read_secure(app) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            log::warn!("Secure Telegram API credential lookup failed: {error}");
+            None
+        }
+    };
+    let legacy = parse_legacy_credentials(app)?;
+
+    select_api_credentials(None, secure, legacy).ok_or_else(|| {
+        "TeraRelay application credentials are not configured in this build.".to_string()
     })
 }
 
@@ -307,6 +358,19 @@ pub fn delete_api_credentials(_app: &tauri::AppHandle) -> Result<(), String> {
 pub fn cmd_migrate_legacy_api_credentials(
     app_handle: tauri::AppHandle,
 ) -> Result<SecureCredentialStatus, String> {
+    if let Some(credentials) = bundled_api_credentials() {
+        if matches!(parse_legacy_credentials(&app_handle), Ok(Some(_))) {
+            remove_legacy_api_hash(&app_handle)?;
+        }
+        return Ok(SecureCredentialStatus {
+            available: secure_store_available(&app_handle),
+            has_credentials: true,
+            built_in: true,
+            migrated: false,
+            api_id: Some(credentials.api_id),
+        });
+    }
+
     let secure_existing = read_secure(&app_handle).ok().flatten();
     if let Some(credentials) = secure_existing {
         if parse_legacy_credentials(&app_handle)?.is_some() {
@@ -315,17 +379,20 @@ pub fn cmd_migrate_legacy_api_credentials(
         return Ok(SecureCredentialStatus {
             available: secure_store_available(&app_handle),
             has_credentials: true,
+            built_in: false,
             migrated: false,
             api_id: Some(credentials.api_id),
         });
     }
 
     let Some(legacy) = parse_legacy_credentials(&app_handle)? else {
+        let bundled = bundled_api_credentials();
         return Ok(SecureCredentialStatus {
             available: secure_store_available(&app_handle),
-            has_credentials: false,
+            has_credentials: bundled.is_some(),
+            built_in: bundled.is_some(),
             migrated: false,
-            api_id: None,
+            api_id: bundled.map(|credentials| credentials.api_id),
         });
     };
 
@@ -333,6 +400,7 @@ pub fn cmd_migrate_legacy_api_credentials(
         return Ok(SecureCredentialStatus {
             available: false,
             has_credentials: true,
+            built_in: false,
             migrated: false,
             api_id: Some(legacy.api_id),
         });
@@ -349,6 +417,7 @@ pub fn cmd_migrate_legacy_api_credentials(
     Ok(SecureCredentialStatus {
         available: true,
         has_credentials: true,
+        built_in: false,
         migrated: true,
         api_id: Some(legacy.api_id),
     })
@@ -358,16 +427,33 @@ pub fn cmd_migrate_legacy_api_credentials(
 pub fn cmd_secure_credential_status(
     app_handle: tauri::AppHandle,
 ) -> Result<SecureCredentialStatus, String> {
+    if let Some(credentials) = bundled_api_credentials() {
+        return Ok(SecureCredentialStatus {
+            available: secure_store_available(&app_handle),
+            has_credentials: true,
+            built_in: true,
+            migrated: false,
+            api_id: Some(credentials.api_id),
+        });
+    }
+
     let secure = read_secure(&app_handle).ok().flatten();
     let legacy = parse_legacy_credentials(&app_handle)?;
+    let bundled = if secure.is_none() && legacy.is_none() {
+        bundled_api_credentials()
+    } else {
+        None
+    };
     let api_id = secure
         .as_ref()
         .map(|credentials| credentials.api_id)
-        .or_else(|| legacy.as_ref().map(|credentials| credentials.api_id));
+        .or_else(|| legacy.as_ref().map(|credentials| credentials.api_id))
+        .or_else(|| bundled.as_ref().map(|credentials| credentials.api_id));
 
     Ok(SecureCredentialStatus {
         available: secure_store_available(&app_handle),
-        has_credentials: secure.is_some() || legacy.is_some(),
+        has_credentials: secure.is_some() || legacy.is_some() || bundled.is_some(),
+        built_in: bundled.is_some(),
         migrated: false,
         api_id,
     })
@@ -380,8 +466,98 @@ pub fn cmd_delete_saved_api_credentials(app_handle: tauri::AppHandle) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::parse_legacy_api_id;
+    use super::{
+        parse_configured_api_credentials, parse_legacy_api_id, select_api_credentials,
+        StoredTelegramApiCredentials,
+    };
     use serde_json::json;
+
+    #[test]
+    fn bundled_credential_configuration_requires_valid_complete_pair() {
+        let credentials = parse_configured_api_credentials(
+            Some("123456"),
+            Some("0123456789abcdef0123456789ABCDEF"),
+        )
+        .expect("valid application credentials are accepted");
+        assert_eq!(
+            credentials,
+            StoredTelegramApiCredentials {
+                api_id: 123456,
+                api_hash: "0123456789abcdef0123456789abcdef".to_string(),
+            }
+        );
+
+        for (api_id, api_hash) in [
+            (None, Some("0123456789abcdef0123456789abcdef")),
+            (Some("0"), Some("0123456789abcdef0123456789abcdef")),
+            (Some("-2"), Some("0123456789abcdef0123456789abcdef")),
+            (Some("not-an-id"), Some("0123456789abcdef0123456789abcdef")),
+            (Some("123456"), None),
+            (Some("123456"), Some("too-short")),
+            (Some("123456"), Some("0123456789abcdef0123456789abcdeg")),
+        ] {
+            assert!(
+                parse_configured_api_credentials(api_id, api_hash).is_none(),
+                "invalid pair must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_debug_output_never_discloses_api_hash() {
+        let credentials = StoredTelegramApiCredentials {
+            api_id: 123456,
+            api_hash: "secret-hash-value".to_string(),
+        };
+        let output = format!("{credentials:?}");
+        assert!(output.contains("123456"));
+        assert!(output.contains("[REDACTED]"));
+        assert!(!output.contains("secret-hash-value"));
+    }
+
+    #[test]
+    fn bundled_credentials_are_read_only_from_native_build_environment() {
+        assert_eq!(
+            super::bundled_api_credentials(),
+            parse_configured_api_credentials(
+                option_env!("TERARELAY_TELEGRAM_API_ID"),
+                option_env!("TERARELAY_TELEGRAM_API_HASH"),
+            )
+        );
+    }
+
+    #[test]
+    fn bundled_credentials_take_precedence_over_existing_user_credentials() {
+        let bundled = StoredTelegramApiCredentials {
+            api_id: 100,
+            api_hash: "b".repeat(32),
+        };
+        let secure = StoredTelegramApiCredentials {
+            api_id: 200,
+            api_hash: "c".repeat(32),
+        };
+        let legacy = StoredTelegramApiCredentials {
+            api_id: 300,
+            api_hash: "d".repeat(32),
+        };
+
+        assert_eq!(
+            select_api_credentials(
+                Some(bundled.clone()),
+                Some(secure.clone()),
+                Some(legacy.clone()),
+            ),
+            Some(bundled)
+        );
+        assert_eq!(
+            select_api_credentials(None, Some(secure.clone()), Some(legacy.clone())),
+            Some(secure)
+        );
+        assert_eq!(
+            select_api_credentials(None, None, Some(legacy.clone())),
+            Some(legacy)
+        );
+    }
 
     #[test]
     fn parses_positive_legacy_api_ids_from_strings_and_numbers() {

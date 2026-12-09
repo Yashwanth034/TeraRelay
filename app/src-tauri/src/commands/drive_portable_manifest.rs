@@ -522,13 +522,13 @@ mod tests {
             rand::random::<u128>()
         ));
         fs::create_dir(&dir).unwrap();
-        let path = dir.join("record.json");
+        let _path = dir.join("record.json");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink("/tmp/missing", &path).unwrap();
-            assert!(read_checked(&path.to_string_lossy()).is_err());
-            assert!(write_new(&path.to_string_lossy(), b"hi").is_err());
-            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/tmp/missing", &_path).unwrap();
+            assert!(read_checked(&_path.to_string_lossy()).is_err());
+            assert!(write_new(&_path.to_string_lossy(), b"hi").is_err());
+            fs::remove_file(&_path).unwrap();
         }
         fs::remove_dir(&dir).unwrap();
     }

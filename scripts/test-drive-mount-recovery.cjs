@@ -45,7 +45,7 @@ function harness(options={}){
   if(command==='cmd_drive_status'){
    const raw=await (options.status?options.status():{supported:options.supported??true,mounted});
    if(options.rawStatus) return raw;
-   return {native_recovery:false,mount_point:raw.mounted?'/fixture/drive':null,...raw};
+   return {native_recovery:false,mounting:false,mount_point:raw.mounted?'/fixture/drive':null,...raw};
   }
   if(command==='cmd_drive_mount'){if(options.mount)return options.mount();mounted=true;return{mounted:true}}
   if(command==='cmd_drive_unmount'){mounted=false;return{mounted:false}}
@@ -80,7 +80,7 @@ function harness(options={}){
   await flush();
   assert.ok(h.state().nativeMountError,'malformed provider status must surface an error');
   assert.equal(h.calls.filter(c=>c==='cmd_drive_mount').length,0);
-  response={supported:true,mounted:false,native_recovery:false,mount_point:null};
+  response={supported:true,mounted:false,mounting:false,native_recovery:false,mount_point:null};
   h.tick();await flush();
   assert.equal(h.calls.filter(c=>c==='cmd_drive_mount').length,1);
   assert.equal(h.state().nativeMountError,null);

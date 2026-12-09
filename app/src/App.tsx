@@ -146,14 +146,29 @@ function AppContent() {
             return;
           }
 
+          let configuredApiId: number | null = null;
           try {
-            await invoke("cmd_migrate_legacy_api_credentials");
+            const credentialStatus = await invoke<{ api_id?: number | null }>("cmd_migrate_legacy_api_credentials");
+            const candidate = credentialStatus.api_id;
+            if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0) {
+              configuredApiId = candidate;
+            }
           } catch (error) {
             console.warn("Credential migration unavailable; the saved session was preserved.", error);
           }
           const store = await load("config.json");
           const savedId = await store.get<string | number>("api_id");
-          const apiId = typeof savedId === "number" ? savedId : Number(savedId);
+          const storedApiId = typeof savedId === "number" ? savedId : Number(savedId);
+          const apiId = configuredApiId ?? storedApiId;
+          if (configuredApiId !== null && configuredApiId !== storedApiId) {
+            try {
+              await store.set("api_id", String(configuredApiId));
+              await store.delete("api_hash");
+              await store.save();
+            } catch (error) {
+              console.warn("Could not refresh the saved non-secret Telegram API ID.", error);
+            }
+          }
           if (!Number.isSafeInteger(apiId) || apiId <= 0) {
             setSessionRecoveryDetail("Your saved Telegram session exists, but its API ID is unavailable. The session has not been deleted.");
           } else {

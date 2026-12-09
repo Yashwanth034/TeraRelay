@@ -647,12 +647,32 @@ test('external video chooser sorts MPV first and hands the selected file to nati
   }
 });
 
-test('external video chooser exposes registered-app fallback and Escape dismissal', () => {
+test('external video chooser exposes registered-app fallback only on Linux', () => {
   const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/ExternalVideoPlayerDialog.tsx'), 'utf8');
+  const platform = fs.readFileSync(path.join(root, 'app/src/hooks/usePlatform.ts'), 'utf8');
   assert.ok(source.includes("if (event.key === 'Escape')"), 'External video chooser does not close on Escape');
-  assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Open with does not query registered desktop applications');
-  assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Open with does not hand the selected application to the native backend');
+  assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Linux Open with does not query registered desktop applications');
+  assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Linux Open with does not hand the selected application to the native backend');
   assert.ok(source.includes('Choose another installed video player'), 'Open with action has no accessible helper text');
+  assert.match(source, /isLinux\s*&&\s*\(/, 'Open with action is not gated to Linux');
+  assert.match(platform, /isLinux:\s*osType\s*===\s*'linux'/, 'Platform hook does not identify Linux');
+});
+
+test('external video chooser does not show the unsupported Open with action on Windows', async () => {
+  const previousType = ipc.type;
+  ipc.type = () => 'windows';
+  try {
+    const h = createExternalVideoDialogHarness();
+    h.render();
+    for (const effect of h.effects) effect();
+    await h.flush();
+    h.render();
+    assert.ok(h.button('MPV'), 'Windows MPV option is missing');
+    assert.ok(h.button('VLC'), 'Windows VLC option is missing');
+    assert.equal(h.button('Open with…'), undefined, 'Windows shows an Open with action the backend cannot execute');
+  } finally {
+    ipc.type = previousType;
+  }
 });
 
 test('audio MediaPlayer retains its own navigation and native playback shortcuts', () => {
@@ -924,11 +944,24 @@ test('channel feed keeps compact rows while grouping uploads by day', () => {
   assert.ok(!source.includes('flex justify-center py-2'), 'Bulky centered date chips were reintroduced');
 });
 
-test('transfer chooser exposes only TeraRelay Boost and TDLib C++', () => {
+test('transfer chooser exposes Boost and clearly disables TDLib on unsupported platforms', () => {
   const source = fs.readFileSync(path.join(root, 'app/src/context/TransferMethodContext.tsx'), 'utf8');
   assert.ok(source.includes('TeraRelay Boost'), 'Boost choice missing');
   assert.ok(source.includes('TDLib / C++'), 'TDLib choice missing');
+  assert.ok(source.includes('disabled={tdlibSupported !== true}'), 'Unsupported TDLib choice is not disabled');
+  assert.ok(source.includes('Checking availability…'), 'TDLib appears selectable before platform support is confirmed');
+  assert.ok(source.includes('Not available on this platform'), 'Unsupported TDLib choice has no availability explanation');
+  assert.ok(source.includes("if (!supported && !isWindowsPlatform) return 'boost'"), 'Phones must retain automatic Boost while Windows shows the chooser');
   assert.ok(!source.includes('Automatic — Recommended') && !source.includes("finish('automatic')"), 'Automatic engine must not exist in V1');
+});
+
+test('Windows native file drag and drop is enabled without changing Linux configuration', () => {
+  const main = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.conf.json'), 'utf8'));
+  const windows = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.windows.conf.json'), 'utf8'));
+  const linux = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.linux.conf.json'), 'utf8'));
+  assert.equal(main.app.windows[0].dragDropEnabled, false, 'Shared default must remain unchanged');
+  assert.equal(windows.app.windows[0].dragDropEnabled, true, 'Windows must receive native file-drop events');
+  assert.equal(linux.app.windows[0].dragDropEnabled, true, 'Existing Linux native file-drop behavior must remain unchanged');
 });
 
 test('Feature A version upload remains independent from Feature B chooser', () => {
@@ -1073,7 +1106,7 @@ test('continuity cancellation cannot leave a late signed-out desktop mount activ
   assert.match(source, /if \(disposed \|\| inFlight\) return;/, 'Cancelled independent recovery can still start a desktop mount');
   assert.match(source, /validateNativeDriveMountStatus\(await invoke<unknown>\('cmd_drive_status'\)\);\s*if \(disposed\) return;/,
     'Late provider status can still start a cancelled mount');
-  assert.match(source, /if \(!status.supported\) \{[\s\S]*?return;[\s\S]*?if \(status.mounted \|\| status.native_recovery \|\| mountHandedToNative\) \{[\s\S]*?return;/,
+  assert.match(source, /if \(!status.supported\) \{[\s\S]*?return;[\s\S]*?if \(status.mounted \|\| status.mounting \|\| status.native_recovery \|\| mountHandedToNative\) \{[\s\S]*?return;/,
     'Recovery must not duplicate a mount already supported/owned natively');
   assert.match(source, /await invoke\('cmd_drive_mount'\);\s*mountHandedToNative = true;\s*if \(disposed && shouldDetachNativeDriveRef\.current\) \{\s*await invoke\('cmd_drive_unmount'\)/,
     'A mount that completes after resolved sign-out is not immediately undone');

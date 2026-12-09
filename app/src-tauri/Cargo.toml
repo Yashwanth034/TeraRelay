@@ -137,9 +137,3 @@ grammers-mtsender = { path = "vendor/grammers-mtsender" }
 [patch.crates-io]
 # Preserve uTP APIs while using the fixed ringbuf line.
 librqbit-utp = { path = "vendor/librqbit-utp" }
-
-[package.metadata.tauri.bundle.windows]
-# Embed the WebView2 bootstrapper so the app works on Windows systems
-# where the WebView2 runtime is not pre-installed (fresh installs, servers, etc.)
-webview-install-mode = "embeddir"
-

@@ -71,6 +71,10 @@
       "resources/remote-import"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
       "nsis": {
         "installerHooks": "windows/nsis/explorer-drive.nsh"
       },

@@ -27,8 +27,8 @@ interface SidebarItemProps {
 /**
  * SidebarItem - Pure DOM event-based drop handling
  * 
- * With Tauri's dragDropEnabled: false, DOM events work reliably.
- * This component handles internal file moves via standard React drag events.
+ * This component handles in-app file moves via standard React drag events.
+ * External OS file drops are handled by ExternalDropBlocker through Tauri.
  * Right-click shows a context menu for folder management.
  */
 export function SidebarItem({

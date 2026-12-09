@@ -1570,6 +1570,23 @@ fn local_metadata_exists(
     Ok(false)
 }
 
+fn snapshot_item_should_preserve_local_metadata(
+    conn: &sqlite::Connection,
+    role: &str,
+    source_channel_id: i64,
+    item: &PosterSnapshotItem,
+    aliases: &[String],
+) -> Result<bool, String> {
+    if role == "owner" {
+        // Owner devices may have different local databases. Preserve an owner's
+        // local record when it exists, but import the snapshot on a fresh device.
+        local_metadata_exists(conn, source_channel_id, item, aliases)
+    } else {
+        // Members may override a shared poster locally with an explicit choice.
+        local_override_exists(conn, item, aliases)
+    }
+}
+
 fn upsert_shared_metadata(
     conn: &sqlite::Connection,
     source_channel_id: i64,
@@ -2039,12 +2056,13 @@ async fn apply_snapshot(
             for item in &usable_items {
                 let aliases =
                     localized_aliases(&item.aliases, source_peer_id, config.source_channel_id);
-                let preserve_local = if config.role == "owner" {
-                    snapshot.format != LEGACY_POSTER_FORMAT
-                        || local_metadata_exists(&conn, config.source_channel_id, item, &aliases)?
-                } else {
-                    local_override_exists(&conn, item, &aliases)?
-                };
+                let preserve_local = snapshot_item_should_preserve_local_metadata(
+                    &conn,
+                    &config.role,
+                    config.source_channel_id,
+                    item,
+                    &aliases,
+                )?;
                 if preserve_local {
                     // Owner-local metadata is authoritative for current snapshots.
                     // Legacy archive migration may fill gaps, but never overwrite
@@ -3531,6 +3549,54 @@ mod tests {
         assert!(
             !local_metadata_exists(&conn, -43, &other_channel, &other_channel.aliases).unwrap()
         );
+    }
+
+    #[test]
+    fn current_snapshot_imports_on_fresh_owner_device_and_preserves_local_items() {
+        let conn = sqlite::open(":memory:").unwrap();
+        crate::db::init_media_metadata_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+
+        let item = sample_item("lf:shared-current");
+        let aliases = vec!["lf:shared-current".to_string()];
+
+        // A second device logged into the same owner account has no local row.
+        // It must import the modern snapshot rather than assuming local data exists.
+        assert!(!snapshot_item_should_preserve_local_metadata(
+            &conn, "owner", -42, &item, &aliases
+        )
+        .unwrap());
+        upsert_shared_metadata(&conn, -42, &item, &aliases, 7).unwrap();
+
+        let imported = media_metadata::load_metadata(&conn, &item.key)
+            .unwrap()
+            .expect("shared snapshot should be imported on the fresh owner device");
+        assert_eq!(imported.title, item.title);
+        let mut source = conn
+            .prepare("SELECT channel_id, sync_source FROM media_metadata WHERE media_key = ?")
+            .unwrap();
+        source.bind((1, item.key.as_str())).unwrap();
+        assert_eq!(source.next().unwrap(), SqliteState::Row);
+        assert_eq!(source.read::<i64, _>(0).unwrap(), -42);
+        assert_eq!(source.read::<String, _>(1).unwrap(), "shared");
+
+        // On an owner device that already has a local record, keep that record.
+        conn.execute(
+            "UPDATE media_metadata
+                SET title = 'Owner local choice', match_state = 'manual', sync_source = 'local'
+              WHERE media_key = 'lf:shared-current'",
+        )
+        .unwrap();
+        assert!(
+            snapshot_item_should_preserve_local_metadata(&conn, "owner", -42, &item, &aliases)
+                .unwrap()
+        );
+
+        // Member-side explicit manual/custom choices remain protected too.
+        assert!(snapshot_item_should_preserve_local_metadata(
+            &conn, "member", -42, &item, &aliases
+        )
+        .unwrap());
     }
 
     #[test]

@@ -642,6 +642,7 @@ export function useFileUpload(
                         sourceIdentity: workingItem.sourceIdentity,
                         uploadName: workingItem.uploadName,
                         folderUploadRoot: workingItem.uploadGroupSourceRoot,
+                        driveFolderDirectoryId: workingItem.driveFolderDirectoryId,
                     });
                     completed = true;
 

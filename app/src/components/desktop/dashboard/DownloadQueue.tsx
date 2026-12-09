@@ -71,7 +71,13 @@ export function DownloadQueue({
                                     {item.filename}
                                 </div>
 
-                                {item.status === 'downloading' && (
+                                {item.transferEngine && (
+                                <span className="shrink-0 text-[10px] text-telegram-subtext">
+                                    {item.transferEngine === 'boost' ? 'TeraRelay Boost · MTProto' : 'TDLib / C++'}
+                                </span>
+                            )}
+
+                            {item.status === 'downloading' && (
                                     <>
                                         <button onClick={() => onPauseItem(item.id)} className="p-1 text-gray-400 hover:text-yellow-400 transition-colors" title="Pause" aria-label={`Pause ${item.filename || 'transfer'}`}>
                                             <Pause className="w-3.5 h-3.5" />

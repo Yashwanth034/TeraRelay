@@ -88,7 +88,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
         // handed to native, a later explicit unmount must remain respected.
         // A successfully validated status also clears stale malformed-probe
         // warnings even when the native worker is still recovering.
-        if (status.mounted || status.native_recovery || mountHandedToNative) {
+        if (status.mounted || status.mounting || status.native_recovery || mountHandedToNative) {
           mountHandedToNative = true;
           lastError = null;
           setState(current => current.nativeMountError === null

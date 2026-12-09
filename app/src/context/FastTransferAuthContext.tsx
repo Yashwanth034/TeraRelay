@@ -331,7 +331,7 @@ export function FastTransferAuthProvider({ children }: { children: ReactNode }) 
                             )}
 
                             <div className="rounded-xl border border-telegram-border/70 bg-telegram-hover/30 px-3.5 py-3 text-[11px] leading-relaxed text-telegram-subtext">
-                                This authorizes only TeraRelay's TDLib/C++ fast-transfer engine. Your saved API ID and API Hash are reused securely.
+                                This authorizes only TeraRelay's TDLib/C++ fast-transfer engine. TeraRelay's configured application credentials are reused; you only authenticate your own Telegram account here.
                             </div>
 
                             <div className="flex justify-end gap-2">

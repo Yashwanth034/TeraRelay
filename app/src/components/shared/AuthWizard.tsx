@@ -25,6 +25,7 @@ type Step = 'setup' | 'phone' | 'code' | 'password';
 interface SecureCredentialStatus {
     available: boolean;
     has_credentials: boolean;
+    built_in: boolean;
     migrated: boolean;
     api_id?: number | null;
 }
@@ -66,6 +67,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     const [step, setStep] = useState<Step>('setup');
     const [checkingCredentials, setCheckingCredentials] = useState(true);
     const [hasSavedCredentials, setHasSavedCredentials] = useState(false);
+    const [builtInCredentials, setBuiltInCredentials] = useState(false);
     const [secureStoreAvailable, setSecureStoreAvailable] = useState(true);
     const [apiId, setApiId] = useState('');
     const [apiHash, setApiHash] = useState('');
@@ -88,6 +90,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                 const status = await invoke<SecureCredentialStatus>('cmd_secure_credential_status');
                 setSecureStoreAvailable(status.available);
                 setHasSavedCredentials(status.has_credentials);
+                setBuiltInCredentials(status.built_in);
                 if (status.api_id) setApiId(String(status.api_id));
                 if (status.has_credentials) setStep('phone');
             } catch {
@@ -118,6 +121,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     const goToSetup = () => {
         setStep('setup');
         setHasSavedCredentials(false);
+        setBuiltInCredentials(false);
         setApiHash('');
         setError(null);
     };
@@ -163,6 +167,14 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
 
         try {
             if (hasSavedCredentials) {
+                const id = Number.parseInt(apiId, 10);
+                if (!Number.isSafeInteger(id) || id <= 0) {
+                    throw new Error('TeraRelay application credentials are unavailable. Reinstall the official build or configure credentials in this development build.');
+                }
+                const store = await load('config.json');
+                await store.set('api_id', String(id));
+                await store.delete('api_hash');
+                await store.save();
                 await invoke('cmd_auth_request_code_saved', { phone: trimmedPhone });
             } else {
                 const id = Number.parseInt(apiId, 10);
@@ -205,7 +217,9 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
             setStep('code');
         } catch (requestError) {
             const message = normalizeError(requestError);
-            if (message.includes('API_ID_INVALID')) {
+            if (message.includes('API_ID_INVALID') && builtInCredentials) {
+                setError("Telegram rejected TeraRelay's configured application credentials. Please install a corrected official build or contact the maintainer.");
+            } else if (message.includes('API_ID_INVALID')) {
                 setStep('setup');
                 setHasSavedCredentials(false);
                 setError('Telegram rejected this API ID / API Hash pair. Check both values at my.telegram.org and try again.');
@@ -298,7 +312,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
 
     const subtitle =
         step === 'setup'
-            ? 'Use your own Telegram API credentials.'
+            ? 'Configure Telegram application credentials for this development build.'
             : step === 'phone'
               ? 'Enter the number connected to your Telegram account.'
               : step === 'code'
@@ -433,15 +447,19 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                                         <div className="flex items-center justify-between gap-3 rounded-xl bg-telegram-primary/5 px-3 py-2.5">
                                             <span className="inline-flex items-center gap-1.5 text-[11px] text-telegram-subtext">
                                                 <ShieldCheck className="h-3.5 w-3.5 text-telegram-primary" />
-                                                API credentials saved securely
+                                                {builtInCredentials
+                                                    ? 'TeraRelay application credentials configured'
+                                                    : 'API credentials saved in secure storage'}
                                             </span>
-                                            <button
-                                                type="button"
-                                                onClick={goToSetup}
-                                                className="text-[11px] font-medium text-telegram-primary hover:underline"
-                                            >
-                                                Change
-                                            </button>
+                                            {!builtInCredentials && (
+                                                <button
+                                                    type="button"
+                                                    onClick={goToSetup}
+                                                    className="text-[11px] font-medium text-telegram-primary hover:underline"
+                                                >
+                                                    Change
+                                                </button>
+                                            )}
                                         </div>
                                     )}
 
@@ -586,7 +604,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                             <ol className="mt-4 space-y-3 text-sm text-telegram-subtext">
                                 <li><span className="font-medium text-telegram-text">1.</span> Open my.telegram.org and sign in.</li>
                                 <li><span className="font-medium text-telegram-text">2.</span> Open <span className="text-telegram-text">API development tools</span> and create an application.</li>
-                                <li><span className="font-medium text-telegram-text">3.</span> Copy the API ID and API Hash into TeraRelay.</li>
+                                <li><span className="font-medium text-telegram-text">3.</span> Configure the API ID and API Hash for this development build.</li>
                             </ol>
 
                             <button

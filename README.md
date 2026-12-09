@@ -54,13 +54,14 @@ TeraRelay uses your own Telegram account. File data is stored through Telegram; 
 
 ## Download the latest release
 
-Choose the Linux package for your distribution:
+The current public release is Linux x86_64:
 
-| Platform | Available release files | Notes |
+| Platform | Public release files | Notes |
 | --- | --- | --- |
-| **Linux x86_64** | `.deb`, `.rpm`, `.AppImage` | Choose the format for your distribution |
+| **Linux x86_64** | deb, rpm, AppImage | Choose the format for your distribution |
+| **Windows x64** | Not yet public | Unsigned NSIS/MSI preview installers are built by manual Desktop CI for native testing only |
 
-**Windows, macOS, Android, and iOS installers are not currently distributed.** Previous Windows/macOS/Android installers were withdrawn pending native installation and security testing. iOS has no public GitHub release package.
+Windows installers remain withheld from public releases until installation, Explorer Cloud Files behavior, real Telegram-account workflows, and uninstall/reinstall recovery have passed physical-device testing. macOS, Android, and iOS installers are also not currently distributed.
 
 **[Get the latest TeraRelay release from GitHub](https://github.com/Yashwanth034/TeraRelay/releases/latest)**
 
@@ -95,7 +96,7 @@ For other workflows, use **Remote Import** for supported URLs and **TeraRelay Dr
 
 Beyond basic folders, the desktop app includes tools for organizing and checking Drive data: folder copy/mirror operations, collections and smart views, duplicate exploration, backup timelines, integrity checks, pending-write recovery, and diagnostic views. These are part of the current product—not a separate download.
 
-Native integration differs by OS. **Linux** supports an optional TDLib/C++ fast-transfer engine; **Windows** includes Explorer integration; **macOS** File Provider distribution depends on Apple provisioning. See [platform and release notes](https://github.com/Yashwanth034/TeraRelay/releases/latest) for distribution limits.
+Native integration differs by OS. **Linux** supports TeraRelay Boost/MTProto and an optional TDLib/C++ fast-transfer engine; **Windows** uses TeraRelay Boost/MTProto and includes native Explorer Cloud Files integration. The optional TDLib/C++ engine is Linux x86_64-only. **macOS** File Provider distribution depends on Apple provisioning. See [platform and release notes](https://github.com/Yashwanth034/TeraRelay/releases/latest) for distribution limits.
 
 ## What's improved in v0.2.6
 
@@ -159,7 +160,7 @@ cd ../..
 bash scripts/check-source.sh
 ```
 
-The CI and public release workflows build and test Linux x86_64 only. Windows, macOS, Android, and iOS jobs are disabled; no installers for those platforms are produced. Release builds enforce dependency audits and updater signing. Automated validation is not a substitute for testing every physical device. [See CI](https://github.com/Yashwanth034/TeraRelay/actions/workflows/ci.yml).
+CI runs the Linux source/test suite and native Windows Rust tests. A manual Desktop CI run with source_only set to false builds Linux and Windows preview installers as short-lived workflow artifacts; these previews are not GitHub Releases, do not include release updater artifacts, and are not Authenticode-signed. The public release workflow remains Linux-only until Windows has passed native installation, real Telegram-account, Explorer Cloud Files, and uninstall/reinstall acceptance on a physical Windows device. Release builds enforce dependency audits and updater signing. Automated validation is not a substitute for testing every physical device. [See CI](https://github.com/Yashwanth034/TeraRelay/actions/workflows/ci.yml).
 
 ## Documentation and support
 

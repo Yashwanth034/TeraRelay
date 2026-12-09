@@ -2441,6 +2441,7 @@ pub async fn cmd_upload_file(
     source_identity: Option<String>,
     upload_name: Option<String>,
     folder_upload_root: Option<String>,
+    drive_folder_directory_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
     tdlib_state: State<'_, crate::tdlib_fast::TdlibFastState>,
@@ -2493,6 +2494,7 @@ pub async fn cmd_upload_file(
         source_identity,
         upload_name,
         folder_upload_root,
+        drive_folder_directory_id,
         app_handle,
         state,
         tdlib_state,
@@ -2537,6 +2539,7 @@ async fn cmd_upload_file_inner(
     source_identity: Option<String>,
     upload_name: Option<String>,
     folder_upload_root: Option<String>,
+    drive_folder_directory_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
     tdlib_state: State<'_, crate::tdlib_fast::TdlibFastState>,
@@ -3325,7 +3328,15 @@ async fn cmd_upload_file_inner(
         // savepoint; a partial local publication must not be acknowledged.
         let visible_entry = {
             let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-            crate::commands::drive_metadata::publish_completed_upload_to_drive(&conn, &manifest)
+            if let Some(directory_id) = drive_folder_directory_id.as_deref() {
+                crate::commands::drive_metadata::publish_completed_upload_to_drive_in_directory(
+                    &conn,
+                    &manifest,
+                    directory_id,
+                )
+            } else {
+                crate::commands::drive_metadata::publish_completed_upload_to_drive(&conn, &manifest)
+            }
         }
         .map_err(|error| format!(
             "Telegram accepted the uploaded file, but local Drive indexing failed: {error}. Retry to recover the upload without losing its remote chunks."
@@ -3975,6 +3986,7 @@ pub async fn initiate_upload(
         folder_id,
         transfer_id,
         transfer_engine,
+        None,
         None,
         None,
         None,
@@ -9074,9 +9086,17 @@ mod folder_upload_manifest_tests {
         std::fs::write(&inside_file, b"episode").unwrap();
         std::fs::write(&outside_file, b"outside").unwrap();
 
-        let root_path = root.to_string_lossy().into_owned();
-        let inside_path = inside_file.to_string_lossy().into_owned();
-        let outside_path = outside_file.to_string_lossy().into_owned();
+        let root_path = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let inside_path = inside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let outside_path = outside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         validate_folder_upload_source(&inside_path, &root_path)
             .await
@@ -11057,6 +11077,7 @@ pub async fn cmd_upload_from_url(
         None,
         None,
         Some(file_name),
+        None,
         None,
         app_handle.clone(),
         state,

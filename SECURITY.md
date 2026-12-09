@@ -14,6 +14,21 @@ TeraRelay stores authentication/session material locally. Never commit or publis
 
 The repository ignore rules and `scripts/check-source.sh` provide release-time guardrails, but maintainers must still review the final Git diff before publishing.
 
+## Telegram application credentials
+
+Official release builds read the TeraRelay application API ID and API hash from the build environment variables:
+
+- `TERARELAY_TELEGRAM_API_ID`
+- `TERARELAY_TELEGRAM_API_HASH`
+
+The Linux release workflow obtains these values from repository Actions secrets with the same names, validates their format without printing them, and passes them only to the native Rust build. They must never be committed to source, placed in frontend variables, included in issue reports, or printed in build logs. Development builds without these variables retain the existing manual-credentials setup flow.
+
+The API hash is embedded in the distributed native binary because Telegram's client API requires the client to present it. Keeping it in Rust avoids exposing it through frontend JavaScript and build-time secret injection prevents accidental source-control disclosure; neither technique makes the hash unrecoverable from a binary distributed to an untrusted computer. Do not describe it as cryptographically hidden or promise extraction detection. The API hash is an application credential, not a user's Telegram authorization session.
+
+When a built-in release pair is present, it is authoritative and takes precedence over API credentials saved by older TeraRelay versions, so existing installations also switch to the TeraRelay application identity. The non-secret API ID is refreshed for saved-session restoration; the previous Telegram authorization session is kept. In development builds without a built-in pair, manually configured credentials continue to use the operating system credential store where supported, with legacy settings migrated when possible. Credential structures redact the API hash in debug output. The user-facing login flow sends the phone number to a native command; the built-in API hash is never sent through the frontend.
+
+Before enabling official releases, configure both repository Actions secrets. Do not paste either value into source code or conversation messages.
+
 ## Telegram storage model
 
 TeraRelay uses Telegram cloud storage as its backing transport/storage layer. Telegram cloud chats are not end-to-end encrypted. Users with a threat model requiring end-to-end confidentiality should encrypt sensitive files before uploading them.

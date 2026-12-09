@@ -1591,6 +1591,58 @@ pub(crate) fn publish_completed_upload_to_drive(
     crate::drive_posix::finish_savepoint(conn, "drive_completed_upload_publish", result)
 }
 
+/// Publish a folder-upload file directly into its prepared Drive directory.
+///
+/// Folder upload destinations are known before the byte transfer starts. Keeping
+/// manifest publication and directory placement inside one outer savepoint avoids
+/// exposing a completed file at the channel root if the later move operation is
+/// interrupted. The ordinary publisher remains unchanged for all other uploads.
+pub(crate) fn publish_completed_upload_to_drive_in_directory(
+    conn: &sqlite::Connection,
+    manifest: &crate::commands::logical_files::LogicalFileManifestV1,
+    directory_id: &str,
+) -> Result<Option<CompletedDriveEntryNotification>, String> {
+    conn.execute("SAVEPOINT drive_completed_upload_publish_in_directory")
+        .map_err(|error| error.to_string())?;
+    let result = (|| {
+        let root_id = imported_directory_id(&manifest.logical_channel_id);
+        if !drive_directory_is_inside_root(conn, directory_id, &root_id)? {
+            return Err(
+                "The folder-upload destination is not inside the selected channel's Drive folder"
+                    .to_string(),
+            );
+        }
+
+        let Some((old_parent, name, new_folder_name, entry_id)) =
+            publish_completed_upload_to_drive(conn, manifest)?
+        else {
+            return Err("Completed folder upload has no visible Drive entry".to_string());
+        };
+
+        if old_parent != directory_id {
+            if old_parent != root_id {
+                return Err(
+                    "Completed folder upload already belongs to a different Drive directory"
+                        .to_string(),
+                );
+            }
+            rename_drive_file(conn, &entry_id, Some(directory_id), &name)?;
+        }
+
+        Ok(Some((
+            directory_id.to_string(),
+            name,
+            new_folder_name,
+            entry_id,
+        )))
+    })();
+    crate::drive_posix::finish_savepoint(
+        conn,
+        "drive_completed_upload_publish_in_directory",
+        result,
+    )
+}
+
 /// Snapshot returned after moving an imported file between shared channels.
 pub(crate) type SharedChannelMoveSnapshot = (String, String, String, String, String);
 
@@ -8814,13 +8866,13 @@ fn drive_manifest_namespace_delta(
 }
 
 fn notify_native_drive_metadata_changed(
-    app_handle: &AppHandle,
+    _app_handle: &AppHandle,
     before: Option<&DriveManifestV1>,
     after: Option<&DriveManifestV1>,
 ) {
     #[cfg(target_os = "linux")]
     if let (Some(before), Some(after)) = (before, after) {
-        if let Some(mount) = app_handle.try_state::<crate::drive_mount::DriveMountState>() {
+        if let Some(mount) = _app_handle.try_state::<crate::drive_mount::DriveMountState>() {
             let delta = drive_manifest_namespace_delta(before, after);
             mount.notify_namespace_changed(&delta.entries, &delta.inodes);
         }
@@ -8835,12 +8887,12 @@ fn notify_native_drive_metadata_changed(
     }
 
     #[cfg(target_os = "macos")]
-    if let Err(error) = crate::drive_provider_ipc::signal_changes(app_handle) {
+    if let Err(error) = crate::drive_provider_ipc::signal_changes(_app_handle) {
         log::warn!("Could not signal macOS TeraRelay Drive after metadata sync: {error}");
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = app_handle;
+    let _ = _app_handle;
 }
 
 /// Dispatch only after the SQLite commit and after releasing the DB mutex.
@@ -17262,6 +17314,87 @@ mod tests {
         let snapshot = drive_snapshot(&conn).unwrap();
         assert_eq!(snapshot.directories.len(), 2);
         assert_eq!(snapshot.files.len(), 2);
+    }
+
+    #[test]
+    fn folder_upload_publishes_files_inside_the_prepared_directory_atomically() {
+        use crate::commands::logical_files::{LogicalFileManifestV1, ManifestChunkV1};
+
+        let conn = memory_db();
+        conn.execute(
+            "CREATE TABLE logical_file_chunks (
+                file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                chunk_size INTEGER NOT NULL, sha256 TEXT,
+                PRIMARY KEY(file_id, chunk_index)
+             );
+             INSERT INTO logical_channels
+                (logical_id, backing_channel_id, name, role, storage_version, created_at, joined_at)
+             VALUES ('folder-channel', 901, 'Series', 'owner', 1, 1, 1);",
+        )
+        .unwrap();
+        ensure_imported_layout(&conn).unwrap();
+
+        let collection = create_drive_directory(
+            &conn,
+            Some("channel-folder-channel"),
+            "When Life Gives You Tangerines",
+        )
+        .unwrap();
+        let season = create_drive_directory(&conn, Some(&collection.id), "Season 1").unwrap();
+        let manifest = LogicalFileManifestV1 {
+            schema_version: crate::commands::logical_files::MANIFEST_SCHEMA_VERSION,
+            file_id: "0123456789abcdef0123456789abcdef".into(),
+            logical_channel_id: "folder-channel".into(),
+            original_name: "EP01.mkv".into(),
+            total_size: 12,
+            mime_type: Some("video/x-matroska".into()),
+            created_at: 1_790_000_000,
+            whole_sha256: None,
+            chunks: vec![ManifestChunkV1 {
+                index: 1,
+                message_id: 9012,
+                size: 12,
+                sha256: None,
+            }],
+        };
+
+        let expected = Some((
+            season.id.clone(),
+            "EP01.mkv".to_string(),
+            None,
+            "import-0123456789abcdef0123456789abcdef".to_string(),
+        ));
+        assert_eq!(
+            publish_completed_upload_to_drive_in_directory(&conn, &manifest, &season.id).unwrap(),
+            expected
+        );
+
+        let snapshot = drive_snapshot(&conn).unwrap();
+        let file = snapshot
+            .files
+            .iter()
+            .find(|file| file.file_id == manifest.file_id)
+            .unwrap();
+        assert_eq!(file.directory_id.as_deref(), Some(season.id.as_str()));
+        assert_eq!(file.display_name, "EP01.mkv");
+
+        let paths = drive_channel_file_paths(&conn, "folder-channel").unwrap();
+        assert_eq!(
+            paths.file_paths.get(&manifest.file_id).map(String::as_str),
+            Some("When Life Gives You Tangerines/Season 1")
+        );
+
+        let revision = state_row(&conn).unwrap();
+        assert_eq!(
+            publish_completed_upload_to_drive_in_directory(&conn, &manifest, &season.id).unwrap(),
+            expected
+        );
+        assert_eq!(drive_snapshot(&conn).unwrap().files.len(), 1);
+        assert_eq!(
+            state_row(&conn).unwrap(),
+            revision,
+            "retrying folder publication must not duplicate the entry or dirty revision"
+        );
     }
 
     #[test]

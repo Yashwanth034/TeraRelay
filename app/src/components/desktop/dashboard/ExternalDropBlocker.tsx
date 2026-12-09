@@ -25,8 +25,7 @@ export function ExternalDropBlocker({ onFilesDropped, onUploadClick, disabled = 
     disabledRef.current = disabled;
 
     // Native Tauri drag/drop supplies real absolute filesystem paths.
-    // Linux enables this at the webview level in tauri.linux.conf.json; platforms
-    // that keep native drag/drop disabled continue to use the DOM fallback below.
+    // Linux and Windows enable it in their platform-specific Tauri configs.
     useEffect(() => {
         let unlisten: (() => void) | undefined;
         let messageTimeout: ReturnType<typeof setTimeout>;
@@ -61,7 +60,7 @@ export function ExternalDropBlocker({ onFilesDropped, onUploadClick, disabled = 
                     }
                 });
             } catch (error) {
-                // Native drag/drop is intentionally disabled on some platforms;
+                // Native drag/drop may be unavailable in browser/dev mode;
                 // the DOM fallback below remains available there.
                 void error;
             }

@@ -163,7 +163,7 @@ export function TopBar({
     const canSyncDrive = Boolean(!driveStatusError && (mountedDrivePath || pathlessMacosDrive));
     // Retry only by explicit user request; never race a native recovery worker.
     const canRetryDrive = Boolean(driveStatus?.supported && !driveStatus?.mounted
-        && !driveStatus?.native_recovery && !driveStatusError);
+        && !driveStatus?.mounting && !driveStatus?.native_recovery && !driveStatusError);
     const canRecheckDrive = driveStatusError || Boolean(driveStatus?.supported
         && driveStatus?.native_recovery && !driveStatus?.mounted);
     const driveTone = driveStatusError ? 'danger' : driveStatus?.mounted ? 'success' : 'warning';
@@ -172,7 +172,8 @@ export function TopBar({
         : !driveStatus ? 'Checking…'
             : !driveStatus.supported ? 'Unsupported'
                 : driveStatus.mounted ? 'Mounted'
-                    : driveStatus.native_recovery ? 'Recovering…' : 'Not mounted';
+                    : driveStatus.mounting ? 'Connecting…'
+                        : driveStatus.native_recovery ? 'Recovering…' : 'Not mounted';
 
     const recheckNativeDriveStatus = async () => {
         if (!canRecheckDrive || driveStatusRetryInFlightRef.current || drivePathActionInFlightRef.current) return;
@@ -223,6 +224,10 @@ export function TopBar({
             }
             if (!liveStatus.supported) {
                 toast.warning('Native Drive mounting is not supported on this device.');
+                return;
+            }
+            if (liveStatus.mounting) {
+                toast.info('TeraRelay Drive is already connecting.');
                 return;
             }
             if (liveStatus.native_recovery) {
@@ -360,7 +365,8 @@ export function TopBar({
                 ? status.provider_kind : 'unrecognized';
             report = ['TeraRelay Drive diagnostics', 'status: verified',
                 `provider: ${provider}`, `supported: ${status.supported}`,
-                `mounted: ${status.mounted}`, `native_recovery: ${status.native_recovery}`,
+                `mounted: ${status.mounted}`, `mounting: ${status.mounting}`,
+                `native_recovery: ${status.native_recovery}`,
             ].join('\n');
         } catch {
             if (lifecycle !== driveMountLifecycleRef.current || epoch !== driveStatusEpochRef.current) {

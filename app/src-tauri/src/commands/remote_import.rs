@@ -502,27 +502,31 @@ async fn command_version_diagnostic(path: &Path) -> Result<String, String> {
     };
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         #[cfg(target_os = "linux")]
-        let mut attempts = 0;
-        loop {
-            #[cfg(target_os = "linux")]
-            {
+        {
+            let mut attempts = 0;
+            loop {
                 attempts += 1;
+                let result = tokio::process::Command::new(path)
+                    .arg(version_flag)
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                if let Err(error) = &result {
+                    if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+                break result;
             }
-            let result = tokio::process::Command::new(path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            tokio::process::Command::new(path)
                 .arg(version_flag)
                 .kill_on_drop(true)
                 .output()
-                .await;
-            #[cfg(target_os = "linux")]
-            if let Err(error) = &result {
-                // Linux can briefly retain a writer after engine preparation.
-                // Retry only ETXTBSY; permission and format errors stay visible.
-                if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 3 {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                }
-            }
-            break result;
+                .await
         }
     })
     .await

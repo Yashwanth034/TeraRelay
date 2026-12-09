@@ -567,7 +567,6 @@ fn is_cloud_placeholder(path: &Path) -> Result<bool, String> {
 #[derive(Debug)]
 struct PlaceholderState {
     identity: DriveNodeId,
-    modified_data_size: i64,
     locally_dirty: bool,
 }
 
@@ -614,7 +613,6 @@ fn placeholder_state(path: &Path) -> Result<Option<PlaceholderState>, String> {
     let modified_data_size = info.ModifiedDataSize.max(0);
     Ok(Some(PlaceholderState {
         identity,
-        modified_data_size,
         // A zero-byte truncate can have no modified byte range while still being
         // a genuine local edit. InSyncState is therefore authoritative for
         // clean-vs-dirty, with ModifiedDataSize retained as a conservative guard.

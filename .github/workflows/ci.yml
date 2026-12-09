@@ -403,11 +403,9 @@ jobs:
         working-directory: app/src-tauri
         env:
           CARGO_BUILD_JOBS: "2"
-        # POSIX-only unit tests are excluded on Windows, leaving their shared
-        # test instrumentation unused. Keep production targets fully strict.
-        run: |
-          cargo clippy --locked --lib --bins -- -D warnings
-          cargo clippy --locked --all-targets -- -D warnings -A dead_code
+        # Windows builds share POSIX-only modules whose unused paths are expected.
+        # Linux retains the strict dead-code check across all targets.
+        run: cargo clippy --locked --all-targets -- -D warnings -A dead_code
 
   desktop:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only == false }}

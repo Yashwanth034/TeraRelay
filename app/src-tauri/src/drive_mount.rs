@@ -1589,7 +1589,9 @@ mod desktop {
     use std::os::windows::fs::{FileExt as WindowsFileExt, OpenOptionsExt};
     #[cfg(target_os = "linux")]
     use std::process::Command;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::UNIX_EPOCH;
     #[cfg(target_os = "linux")]
     use std::time::{Instant, SystemTime};
 

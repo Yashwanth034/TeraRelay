@@ -501,12 +501,12 @@ fn secure_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn secure_file(path: &Path) -> Result<(), String> {
+fn secure_file(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Failed to secure {}: {e}", path.display()))?;
+        fs::set_permissions(_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to secure {}: {e}", _path.display()))?;
     }
     Ok(())
 }

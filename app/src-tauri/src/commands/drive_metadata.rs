@@ -8814,13 +8814,13 @@ fn drive_manifest_namespace_delta(
 }
 
 fn notify_native_drive_metadata_changed(
-    app_handle: &AppHandle,
+    _app_handle: &AppHandle,
     before: Option<&DriveManifestV1>,
     after: Option<&DriveManifestV1>,
 ) {
     #[cfg(target_os = "linux")]
     if let (Some(before), Some(after)) = (before, after) {
-        if let Some(mount) = app_handle.try_state::<crate::drive_mount::DriveMountState>() {
+        if let Some(mount) = _app_handle.try_state::<crate::drive_mount::DriveMountState>() {
             let delta = drive_manifest_namespace_delta(before, after);
             mount.notify_namespace_changed(&delta.entries, &delta.inodes);
         }
@@ -8835,12 +8835,12 @@ fn notify_native_drive_metadata_changed(
     }
 
     #[cfg(target_os = "macos")]
-    if let Err(error) = crate::drive_provider_ipc::signal_changes(app_handle) {
+    if let Err(error) = crate::drive_provider_ipc::signal_changes(_app_handle) {
         log::warn!("Could not signal macOS TeraRelay Drive after metadata sync: {error}");
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = app_handle;
+    let _ = _app_handle;
 }
 
 /// Dispatch only after the SQLite commit and after releasing the DB mutex.

@@ -331,12 +331,12 @@ pub(crate) fn prune_drive_blocks(blocks: &Path, budget: u64) -> Result<u64, Stri
     PRUNE_SORT_CALLS.with(|counter| counter.set(counter.get() + 1));
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     let mut removed = 0u64;
-    for (_, size, path, identity) in files {
+    for (_, size, path, _identity) in files {
         if total <= budget {
             break;
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let result = remove_owned_cache_block(&path, identity)?;
+        let result = remove_owned_cache_block(&path, _identity)?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let result = match std::fs::remove_file(&path) {
             Ok(()) => true,

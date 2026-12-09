@@ -18,6 +18,21 @@ struct DestinationStamp {
     file_identity: (u64, u64, i64, i64),
 }
 
+#[cfg(windows)]
+fn validate_destination_filename(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Windows download destination filename is invalid".to_string())?;
+    crate::drive_fs_core::validate_windows_path_component(name)
+        .map_err(|error| format!("Invalid Windows download destination filename: {error}"))
+}
+
+#[cfg(not(windows))]
+fn validate_destination_filename(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 async fn destination_stamp(path: &Path) -> Result<Option<DestinationStamp>, String> {
     let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
@@ -406,6 +421,7 @@ pub struct DownloadOutput {
 impl DownloadOutput {
     pub async fn create(destination: &str, transfer_id: &str) -> Result<Self, String> {
         let destination = PathBuf::from(destination);
+        validate_destination_filename(&destination)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -468,6 +484,7 @@ impl DownloadOutput {
         remote_identity: String,
     ) -> Result<Self, String> {
         let requested = PathBuf::from(destination);
+        validate_destination_filename(&requested)?;
         let parent = requested
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -844,6 +861,30 @@ mod tests {
         assert!(!output.is_region_confirmed(6, 4));
         drop(output);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_download_destination_rejects_reserved_and_unrepresentable_names() {
+        for name in [
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "PRN",
+            "AUX.log",
+            "COM1.txt",
+            "LPT9",
+            "bad:name.txt",
+            "trailing.",
+            "trailing ",
+        ] {
+            let path = PathBuf::from(format!(r"C:\Downloads\{name}"));
+            assert!(
+                validate_destination_filename(&path).is_err(),
+                "invalid Windows download destination was accepted: {name:?}"
+            );
+        }
+        assert!(validate_destination_filename(&PathBuf::from(r"C:\Downloads\movie.mkv")).is_ok());
     }
 
     #[tokio::test]

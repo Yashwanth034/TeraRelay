@@ -15,6 +15,11 @@ export const isIOSPlatform = ((): boolean => {
   catch { return typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent); }
 })();
 
+export const isWindowsPlatform = ((): boolean => {
+  try { return osType() === 'windows'; }
+  catch { return typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent); }
+})();
+
 export const isMobilePlatform = isAndroidPlatform || isIOSPlatform;
 
 export function formatBytes(bytes: number, decimals = 2) {
@@ -279,12 +284,28 @@ export function showFileDialogFallback(options: FileDialogFallbackOptions = {}):
   });
 }
 
-export function sanitizeFilename(name: string): string {
-    return name
+export function sanitizeFilename(name: string, windows = isWindowsPlatform): string {
+    let safe = name
         .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
         .trim()
-        .replace(/^\.+|\.+$/g, '')
-        || 'file';
+        .replace(/^\.+|\.+$/g, '');
+    if (!safe) return 'file';
+
+    if (windows) {
+        let bounded = '';
+        let utf16Length = 0;
+        for (const character of safe) {
+            if (utf16Length + character.length > 240) break;
+            bounded += character;
+            utf16Length += character.length;
+        }
+        safe = bounded.replace(/[ .]+$/g, '') || 'file';
+        const deviceStem = safe.split('.', 1)[0].replace(/[ .]+$/g, '');
+        if (/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/i.test(deviceStem)) {
+            safe = `_${safe}`;
+        }
+    }
+    return safe;
 }
 
 // ── Drag ghost utility ────────────────────────────────────────────────

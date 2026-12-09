@@ -717,6 +717,43 @@ pub fn provider_range_covers(
     Ok(cover_offset <= target_offset && cover_end >= target_end)
 }
 
+pub fn validate_windows_path_component(component: &str) -> Result<(), DriveFsError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || component.chars().any(|character| character <= '\u{1f}')
+        || component.ends_with([' ', '.'])
+        || component.encode_utf16().count() > 255
+    {
+        return Err(DriveFsError::InvalidInput(
+            "Windows path contains a filename component that cannot be represented".to_string(),
+        ));
+    }
+
+    let device_stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    let reserved_device = matches!(
+        device_stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            device_stem.strip_prefix(prefix).unwrap_or_default(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    });
+    if reserved_device {
+        return Err(DriveFsError::InvalidInput(
+            "Windows path contains a reserved device filename".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn windows_volume_target_path(
     volume_dos_name: &str,
     target_path: &str,
@@ -744,26 +781,40 @@ pub fn windows_volume_target_path(
         ));
     }
     let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
+    let absolute_path = if bytes.len() >= 2 && bytes[1] == b':' {
         if !bytes[0].eq_ignore_ascii_case(&volume_bytes[0]) {
             return Err(DriveFsError::AccessDenied(
                 "Windows callback target is on another volume".to_string(),
             ));
         }
-        // "C:relative.txt" is drive-current-directory relative, not C:\\rooted.
+        // "C:relative.txt" is drive-current-directory relative, not C:\rooted.
         if bytes.get(2) != Some(&b'\\') {
             return Err(DriveFsError::InvalidInput(
                 "Windows callback target is drive-relative, not absolute".to_string(),
             ));
         }
-        return Ok(normalized);
-    }
-    if !normalized.starts_with('\\') {
+        normalized.clone()
+    } else {
+        if !normalized.starts_with('\\') {
+            return Err(DriveFsError::InvalidInput(
+                "Windows callback target is not rooted on its volume".to_string(),
+            ));
+        }
+        format!("{volume}{normalized}")
+    };
+
+    let relative = absolute_path.get(3..).ok_or_else(|| {
+        DriveFsError::InvalidInput("Windows callback target is not rooted".to_string())
+    })?;
+    if relative.is_empty() {
         return Err(DriveFsError::InvalidInput(
-            "Windows callback target is not rooted on its volume".to_string(),
+            "Windows callback target cannot be the volume root".to_string(),
         ));
     }
-    Ok(format!("{volume}{normalized}"))
+    for component in relative.split('\\') {
+        validate_windows_path_component(component)?;
+    }
+    Ok(absolute_path)
 }
 
 pub fn align_provider_read_range(
@@ -2991,6 +3042,54 @@ mod tests {
         // with C: and treated as valid same-volume Cloud Files rename targets.
         assert!(windows_volume_target_path("C:", r"\\server\share\item.txt").is_err());
         assert!(windows_volume_target_path("C:", r"\\?\C:\device.txt").is_err());
+        for invalid in [
+            r"\Users\Alice\TeraRelay Drive\bad:name.txt",
+            r"\Users\Alice\TeraRelay Drive\trailing.",
+            r"\Users\Alice\TeraRelay Drive\trailing ",
+            r"\Users\Alice\TeraRelay Drive\CON.txt",
+            r"\Users\Alice\TeraRelay Drive\NUL",
+            r"\Users\Alice\TeraRelay Drive\COM1.log",
+            r"\Users\Alice\TeraRelay Drive\nested\..\escape.txt",
+            r"\Users\Alice\TeraRelay Drive\nested\\file.txt",
+        ] {
+            assert!(
+                windows_volume_target_path("C:", invalid).is_err(),
+                "invalid Windows callback target was accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_path_components_reject_reserved_and_unrepresentable_names() {
+        for invalid in [
+            "bad:name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "PRN",
+            "AUX.log",
+            "COM1.txt",
+            "COM9",
+            "LPT1.csv",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹.log",
+        ] {
+            assert!(
+                validate_windows_path_component(invalid).is_err(),
+                "invalid Windows filename component was accepted: {invalid:?}"
+            );
+        }
+        assert!(validate_windows_path_component(&"x".repeat(256)).is_err());
+        assert!(validate_windows_path_component("日本語 – O'Brien (2026) [1080p].mkv").is_ok());
     }
 
     #[test]

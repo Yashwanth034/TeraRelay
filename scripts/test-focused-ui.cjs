@@ -647,12 +647,32 @@ test('external video chooser sorts MPV first and hands the selected file to nati
   }
 });
 
-test('external video chooser exposes registered-app fallback and Escape dismissal', () => {
+test('external video chooser exposes registered-app fallback only on Linux', () => {
   const source = fs.readFileSync(path.join(root, 'app/src/components/desktop/dashboard/ExternalVideoPlayerDialog.tsx'), 'utf8');
+  const platform = fs.readFileSync(path.join(root, 'app/src/hooks/usePlatform.ts'), 'utf8');
   assert.ok(source.includes("if (event.key === 'Escape')"), 'External video chooser does not close on Escape');
-  assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Open with does not query registered desktop applications');
-  assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Open with does not hand the selected application to the native backend');
+  assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Linux Open with does not query registered desktop applications');
+  assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Linux Open with does not hand the selected application to the native backend');
   assert.ok(source.includes('Choose another installed video player'), 'Open with action has no accessible helper text');
+  assert.match(source, /isLinux\s*&&\s*\(/, 'Open with action is not gated to Linux');
+  assert.match(platform, /isLinux:\s*osType\s*===\s*'linux'/, 'Platform hook does not identify Linux');
+});
+
+test('external video chooser does not show the unsupported Open with action on Windows', async () => {
+  const previousType = ipc.type;
+  ipc.type = () => 'windows';
+  try {
+    const h = createExternalVideoDialogHarness();
+    h.render();
+    for (const effect of h.effects) effect();
+    await h.flush();
+    h.render();
+    assert.ok(h.button('MPV'), 'Windows MPV option is missing');
+    assert.ok(h.button('VLC'), 'Windows VLC option is missing');
+    assert.equal(h.button('Open with…'), undefined, 'Windows shows an Open with action the backend cannot execute');
+  } finally {
+    ipc.type = previousType;
+  }
 });
 
 test('audio MediaPlayer retains its own navigation and native playback shortcuts', () => {

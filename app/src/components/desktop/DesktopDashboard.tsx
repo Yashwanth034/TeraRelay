@@ -280,23 +280,31 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const sharedSort: ChannelViewSort = isChannelViewSort(channelMediaSettings?.viewSort)
         ? channelMediaSettings.viewSort
         : 'oldest';
-    const [sortOverride, setSortOverride] = useState<ChannelViewSort | null>(null);
+    const [sortOverride, setSortOverride] = useState<{
+        folderId: number;
+        sort: ChannelViewSort | null;
+    } | null>(null);
     useEffect(() => {
-        setSortOverride(activeFolderId === null ? null : readSortOverride(activeFolderId));
+        setSortOverride(activeFolderId === null
+            ? null
+            : { folderId: activeFolderId, sort: readSortOverride(activeFolderId) });
     }, [activeFolderId]);
-    const channelViewSort = (!activeChannelReadOnly ? sharedSort : (sortOverride ?? sharedSort));
+    const activeSortOverride = sortOverride?.folderId === activeFolderId
+        ? sortOverride.sort
+        : null;
+    const channelViewSort = (!activeChannelReadOnly ? sharedSort : (activeSortOverride ?? sharedSort));
     const handleChannelViewSort = useCallback(async (sort: ChannelViewSort) => {
         if (activeFolderId === null) return;
         if (!activeChannelReadOnly) {
             await invoke('cmd_set_channel_view_sort', { folderId: activeFolderId, sort });
             writeSortOverride(activeFolderId, null);
-            setSortOverride(null);
+            setSortOverride({ folderId: activeFolderId, sort: null });
             await reloadChannelMediaSettings();
             return;
         }
         const next = sort === sharedSort ? null : sort;
         writeSortOverride(activeFolderId, next);
-        setSortOverride(next);
+        setSortOverride({ folderId: activeFolderId, sort: next });
     }, [activeChannelReadOnly, activeFolderId, reloadChannelMediaSettings, sharedSort]);
     const posterMedia = useMediaMetadata({
         files: postersEnabled ? displayedFiles : [],
@@ -1309,6 +1317,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
                     postersEnabled={settings.postersEnabled}
                     channelMode={activeFolderId !== null}
                     readOnly={activeChannelReadOnly}
+                    assumeTeluguAudio={activeFolderId !== null && activeChannel?.role === 'owner'}
                     onMatch={activeChannelReadOnly ? undefined : (file) => setMatchTarget(file)}
                 />
             )}

@@ -1931,6 +1931,14 @@ pub async fn create_split_temp(
 mod tests {
     use super::*;
 
+    fn test_python_command() -> &'static str {
+        if cfg!(windows) {
+            "python"
+        } else {
+            "python3"
+        }
+    }
+
     #[test]
     fn split_upload_guard_removes_staged_file_and_empty_directory() {
         let root = crate::test_temp_dir().join(format!(
@@ -2022,7 +2030,7 @@ events = [
 for event in events:
     print(json.dumps(event), flush=True)
 "#;
-        let mut child = std::process::Command::new("python3")
+        let mut child = std::process::Command::new(test_python_command())
             .args(["-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2071,7 +2079,7 @@ for event in events:
         let session = dir.join("saved-tdlib-session");
         std::fs::write(&session, b"existing session must stay intact").unwrap();
 
-        let mut child = StdCommand::new("python3")
+        let mut child = StdCommand::new(test_python_command())
             .args(["-u", "-c", "import sys; sys.exit(42)"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2100,7 +2108,7 @@ for event in events:
             b"existing session must stay intact"
         );
 
-        let mut second = StdCommand::new("python3")
+        let mut second = StdCommand::new(test_python_command())
             .args(["-u", "-c", "import time; time.sleep(60)"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2147,7 +2155,7 @@ for event in events:
         ));
         std::fs::create_dir(&dir).unwrap();
         let script = "import sys\nprint('TDLIB_SIMULATED_FATAL', file=sys.stderr, flush=True)\nsys.exit(77)\n";
-        let mut child = StdCommand::new("python3")
+        let mut child = StdCommand::new(test_python_command())
             .arg("-u")
             .arg("-c")
             .arg(script)
@@ -2265,7 +2273,7 @@ r=json.loads(sys.stdin.readline())
 print(json.dumps({"event":"result","id":r["id"],"ok":False,"error":"GC timed out"}),flush=True)
 time.sleep(60)
 "#;
-        let mut child = StdCommand::new("python3")
+        let mut child = StdCommand::new(test_python_command())
             .arg("-u")
             .arg("-c")
             .arg(script)

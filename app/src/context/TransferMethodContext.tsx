@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Zap, Cpu, X } from 'lucide-react';
+import { isWindowsPlatform } from '../utils';
 
 export type TransferEngine = 'boost' | 'tdlib';
 
@@ -47,9 +48,9 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
             supported = await invoke<boolean>('cmd_tdlib_transfer_supported').catch(() => false);
             setTdlibSupported(supported);
         }
-        // The desktop C++ engine does not exist on a phone. Always use the
-        // parallel transfer path there instead of asking or falling back slow.
-        if (!supported) return 'boost' as TransferEngine;
+        // Windows keeps the chooser visible so Boost is explicit and TDLib is
+        // clearly unavailable. Phones retain their existing automatic Boost path.
+        if (!supported && !isWindowsPlatform) return 'boost' as TransferEngine;
         // A native file picker or a rapid double click must never open two
         // competing engine dialogs. Resolve any abandoned request as cancelled.
         if (pendingRef.current) {
@@ -119,7 +120,7 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
                             <button
                                 type="button"
                                 onClick={() => finish('tdlib')}
-                                disabled={tdlibSupported === false}
+                                disabled={tdlibSupported !== true}
                                 className="tr-modal-option flex w-full items-center gap-3 px-4 py-3 text-left disabled:cursor-not-allowed disabled:opacity-45"
                             >
                                 <span className="tr-modal-icon flex h-10 w-10 shrink-0 items-center justify-center">
@@ -130,9 +131,11 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
                                         TDLib / C++
                                     </span>
                                     <span className="block text-xs text-telegram-subtext">
-                                        {tdlibSupported === false
-                                            ? 'Not available on this platform'
-                                            : 'Native transfer engine'}
+                                        {tdlibSupported === null
+                                            ? 'Checking availability…'
+                                            : tdlibSupported
+                                                ? 'Native transfer engine'
+                                                : 'Not available on this platform'}
                                     </span>
                                 </span>
                             </button>

@@ -37,6 +37,16 @@ export function displayFileName(name?: string) {
     return trimmed || 'Unnamed file';
 }
 
+export function fileNameFromPath(path?: string) {
+    const value = path?.trim();
+    if (!value) return 'Unnamed file';
+    let end = value.length;
+    while (end > 0 && (value[end - 1] === '/' || value[end - 1] === '\\')) end--;
+    const normalized = value.slice(0, end);
+    const separator = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+    return normalized.slice(separator + 1) || value;
+}
+
 export function formatCompactTimestamp(value?: string) {
     if (!value) return '';
     const normalized = value.endsWith(' UTC')

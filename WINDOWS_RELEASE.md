@@ -38,3 +38,7 @@ For non-Store distribution, publish repeated releases with the same trusted sign
 ## Native acceptance gate
 
 Do not set `WINDOWS_RELEASE_ACCEPTED=true` until `WINDOWS_RELEASE_TEST_PLAN.md` has passed on the actual supported Windows laptop, including Telegram login/session restore, upload/download integrity, external player launching, Remote Import helpers, Explorer Cloud Files hydration and edits, offline reconciliation, upgrades, and uninstall/reinstall cleanup. Windows-host CI compilation and installer signing do not replace those OS-level tests.
+
+## Uninstall and local placeholder behaviour
+
+Windows Cloud Files unregister semantics are important: fully hydrated placeholders are reverted to ordinary local files, while dehydrated placeholders are removed from the local machine when the sync root is unregistered. This does not delete the Telegram-backed remote files; they are projected again when TeraRelay is reinstalled and signed in. The uninstaller must still refuse to detach a sync root it does not own or one that remains connected. Validate this with disposable files on the Windows acceptance machine before setting the public-release acceptance gate.

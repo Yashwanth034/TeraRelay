@@ -944,11 +944,24 @@ test('channel feed keeps compact rows while grouping uploads by day', () => {
   assert.ok(!source.includes('flex justify-center py-2'), 'Bulky centered date chips were reintroduced');
 });
 
-test('transfer chooser exposes only TeraRelay Boost and TDLib C++', () => {
+test('transfer chooser exposes Boost and clearly disables TDLib on unsupported platforms', () => {
   const source = fs.readFileSync(path.join(root, 'app/src/context/TransferMethodContext.tsx'), 'utf8');
   assert.ok(source.includes('TeraRelay Boost'), 'Boost choice missing');
   assert.ok(source.includes('TDLib / C++'), 'TDLib choice missing');
+  assert.ok(source.includes('disabled={tdlibSupported !== true}'), 'Unsupported TDLib choice is not disabled');
+  assert.ok(source.includes('Checking availability…'), 'TDLib appears selectable before platform support is confirmed');
+  assert.ok(source.includes('Not available on this platform'), 'Unsupported TDLib choice has no availability explanation');
+  assert.ok(source.includes("if (!supported && !isWindowsPlatform) return 'boost'"), 'Phones must retain automatic Boost while Windows shows the chooser');
   assert.ok(!source.includes('Automatic — Recommended') && !source.includes("finish('automatic')"), 'Automatic engine must not exist in V1');
+});
+
+test('Windows native file drag and drop is enabled without changing Linux configuration', () => {
+  const main = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.conf.json'), 'utf8'));
+  const windows = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.windows.conf.json'), 'utf8'));
+  const linux = JSON.parse(fs.readFileSync(path.join(root, 'app/src-tauri/tauri.linux.conf.json'), 'utf8'));
+  assert.equal(main.app.windows[0].dragDropEnabled, false, 'Shared default must remain unchanged');
+  assert.equal(windows.app.windows[0].dragDropEnabled, true, 'Windows must receive native file-drop events');
+  assert.equal(linux.app.windows[0].dragDropEnabled, true, 'Existing Linux native file-drop behavior must remain unchanged');
 });
 
 test('Feature A version upload remains independent from Feature B chooser', () => {
@@ -1093,7 +1106,7 @@ test('continuity cancellation cannot leave a late signed-out desktop mount activ
   assert.match(source, /if \(disposed \|\| inFlight\) return;/, 'Cancelled independent recovery can still start a desktop mount');
   assert.match(source, /validateNativeDriveMountStatus\(await invoke<unknown>\('cmd_drive_status'\)\);\s*if \(disposed\) return;/,
     'Late provider status can still start a cancelled mount');
-  assert.match(source, /if \(!status.supported\) \{[\s\S]*?return;[\s\S]*?if \(status.mounted \|\| status.native_recovery \|\| mountHandedToNative\) \{[\s\S]*?return;/,
+  assert.match(source, /if \(!status.supported\) \{[\s\S]*?return;[\s\S]*?if \(status.mounted \|\| status.mounting \|\| status.native_recovery \|\| mountHandedToNative\) \{[\s\S]*?return;/,
     'Recovery must not duplicate a mount already supported/owned natively');
   assert.match(source, /await invoke\('cmd_drive_mount'\);\s*mountHandedToNative = true;\s*if \(disposed && shouldDetachNativeDriveRef\.current\) \{\s*await invoke\('cmd_drive_unmount'\)/,
     'A mount that completes after resolved sign-out is not immediately undone');

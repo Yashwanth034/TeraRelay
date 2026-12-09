@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sanitizeFilename } from '../src/utils.ts';
+import { fileNameFromPath, sanitizeFilename } from '../src/utils.ts';
 
 test('Windows downloads prefix reserved device names without changing ordinary names', () => {
     for (const name of ['CON', 'con.mp4', 'PRN.txt', 'AUX', 'NUL.tar.gz', 'COM1.log', 'COM9', 'LPT1.csv', 'LPT9', 'CONIN$', 'CONOUT$', 'COM¹.mkv', 'LPT².mkv']) {
@@ -19,4 +19,12 @@ test('non-Windows filenames retain their existing sanitization behavior', () => 
     assert.equal(sanitizeFilename('CON.mp4', false), 'CON.mp4');
     assert.equal(sanitizeFilename('movie:name?.mkv', false), 'movie_name_.mkv');
     assert.equal(sanitizeFilename('...'), 'file');
+});
+
+
+test('transfer queue labels show a filename for Windows and POSIX paths', () => {
+    assert.equal(fileNameFromPath(['C:', 'Users', 'yash', 'Videos', 'Episode 01.mkv'].join(String.fromCharCode(92))), 'Episode 01.mkv');
+    assert.equal(fileNameFromPath('/home/yash/Videos/Episode 01.mkv'), 'Episode 01.mkv');
+    assert.equal(fileNameFromPath('C:\\'), 'C:');
+    assert.equal(fileNameFromPath(undefined), 'Unnamed file');
 });

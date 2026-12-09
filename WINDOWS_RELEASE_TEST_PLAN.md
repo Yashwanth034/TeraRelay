@@ -50,6 +50,7 @@ The Windows Cloud Files provider is native Windows integration. Static tests and
 - Disconnect the network, make a small offline rename/edit, reconnect, and verify reconciliation. Conflicts must be reported rather than silently overwriting either side.
 - Restart TeraRelay and Windows; confirm the sync root reconnects and the namespace remains consistent.
 - Confirm files outside the TeraRelay Drive root are never touched by sync or cleanup.
+- Before uninstalling, understand the Windows Cloud Files contract: unregistering the sync root converts fully hydrated placeholders back to ordinary local files, but Windows permanently removes dehydrated placeholders from the local machine. Their Telegram-backed remote files are not deleted and will be projected again after reinstall/login. Test this only with disposable data and verify remote files remain available.
 - Confirm the uninstaller unregisters only the TeraRelay-owned sync root and Explorer registry entries. It must not remove the Telegram session or unrelated files.
 - Confirm all TeraRelay-owned Explorer namespace keys are under the installing user's `HKCU`, not another account or `HKLM`.
 

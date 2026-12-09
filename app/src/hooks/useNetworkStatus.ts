@@ -1,11 +1,11 @@
 import { useState, useEffect } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 
 let networkProbe: Promise<boolean> | null = null;
 
 function checkNetworkAvailability(): Promise<boolean> {
     if (!networkProbe) {
-        networkProbe = import('@tauri-apps/api/core')
-            .then(({ invoke }) => invoke<boolean>('cmd_is_network_available'))
+        networkProbe = invoke<boolean>('cmd_is_network_available')
             .finally(() => { networkProbe = null; });
     }
     return networkProbe;

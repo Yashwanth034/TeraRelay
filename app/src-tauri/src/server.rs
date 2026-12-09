@@ -25,6 +25,8 @@ struct StreamQuery {
     cache_key: Option<String>,
     #[serde(rename = "expectedSize")]
     expected_size: Option<u64>,
+    #[serde(rename = "invalidateOnError")]
+    invalidate_on_error: Option<bool>,
     native: Option<bool>,
 }
 
@@ -112,6 +114,47 @@ pub fn parse_range_header(header_val: &str, total_size: u64) -> Option<(u64, u64
 #[cfg(test)]
 mod range_tests {
     use super::{parse_range_header, StreamQuery};
+
+    #[test]
+    fn windows_drive_streams_can_invalidate_stale_media_references_after_a_failed_range() {
+        let enabled =
+            actix_web::web::Query::<StreamQuery>::from_query("invalidateOnError=true").unwrap();
+        assert_eq!(enabled.0.invalidate_on_error, Some(true));
+
+        let default = actix_web::web::Query::<StreamQuery>::from_query("").unwrap();
+        assert_eq!(default.0.invalidate_on_error, None);
+
+        let source = include_str!("server.rs");
+        let stream_builder = source
+            .rsplit_once("async fn build_logical_stream_response(")
+            .unwrap()
+            .1
+            .split_once("#[actix_web::head")
+            .unwrap()
+            .0;
+        assert!(stream_builder.contains("invalidate_stream_media_on_error"));
+        assert!(stream_builder.contains("invalidate_stream_media(media_key)"));
+
+        let drive = include_str!("drive_mount.rs");
+        let legacy_reader = drive
+            .rsplit_once("fn fetch_stream_range(")
+            .unwrap()
+            .1
+            .split_once("fn fetch_encrypted_plain_chunk(")
+            .unwrap()
+            .0;
+        let v2_reader = drive
+            .rsplit_once("fn fetch_v2_plain_crypto_chunk(")
+            .unwrap()
+            .1
+            .split_once("fn fetch_remote_block(")
+            .unwrap()
+            .0;
+        for reader in [legacy_reader, v2_reader] {
+            assert!(reader.contains("if cfg!(target_os = \"windows\")"));
+            assert!(reader.contains("\"&invalidateOnError=true\""));
+        }
+    }
 
     #[test]
     fn parses_closed_range() {
@@ -1284,6 +1327,10 @@ async fn fill_cache_window(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stream response wiring keeps playback state and Windows recovery policy explicit"
+)]
 async fn build_logical_stream_response(
     client: &grammers_client::Client,
     media: LogicalStreamMedia,
@@ -1292,6 +1339,7 @@ async fn build_logical_stream_response(
     declared_duration_secs: Option<f64>,
     duration_key: &str,
     native_player_hint: bool,
+    invalidate_stream_media_on_error: bool,
 ) -> HttpResponse {
     if media.parts.len() == 1 && !matches!(media.parts[0], Media::Document(_)) {
         return build_media_response(
@@ -1446,9 +1494,14 @@ async fn build_logical_stream_response(
                             }
                             match pending.next().await {
                                 Some(result) => {
-                                    let failed = result.is_err();
+                                    if result.is_err() {
+                                        if invalidate_stream_media_on_error {
+                                            invalidate_stream_media(media_key);
+                                        }
+                                        send!(result);
+                                        return;
+                                    }
                                     send!(result);
-                                    if failed { return; }
                                 }
                                 None => return,
                             }
@@ -1809,6 +1862,7 @@ async fn stream_media_inner(
                             duration_secs,
                             &duration_key,
                             query.native.unwrap_or(false),
+                            query.invalidate_on_error.unwrap_or(false),
                         )
                         .await
                     }

@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       source_only:
-        description: Build Linux and Windows preview installers (default); set true for source/tests only
+        description: Build preview installer(s); set true for source/tests only
+        type: boolean
+        default: false
+      windows_only:
+        description: Build only the Windows x64 preview installer; skip the Linux desktop bundle
         type: boolean
         default: false
       signed_windows_preview:
@@ -410,21 +414,13 @@ jobs:
   desktop:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only == false }}
     needs: [source, native-host-tests]
-    name: Desktop preview package / ${{ matrix.name }}
+    name: Desktop preview package / ${{ matrix.target }} x64
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Linux x64
-            os: ubuntu-22.04
-            helper_target: linux-x64
-            artifact: terarelay-linux-x64-preview
-          - name: Windows x64
-            os: windows-latest
-            helper_target: windows-x64
-            artifact: terarelay-windows-x64-preview
+        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows_only == true && '["windows"]' || '["linux","windows"]') }}
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target == 'windows' && 'windows-latest' || 'ubuntu-22.04' }}
     defaults:
       run:
         working-directory: app
@@ -454,7 +450,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
-          key: desktop-${{ matrix.artifact }}
+          key: desktop-${{ matrix.target }}-x64
 
       - name: Install frontend dependencies
         run: npm ci
@@ -462,7 +458,7 @@ jobs:
       - name: Prepare checksum-verified Linux Remote Import helpers
         if: runner.os == 'Linux'
         shell: bash
-        run: python3 ../scripts/prepare-remote-import-engines.py --target linux-x64
+        run: python3 ../scripts/prepare-remote-import-engines.py --target ${{ matrix.target }}-x64
 
       - name: Configure signed Windows QA preview
         if: runner.os == 'Windows' && inputs.signed_windows_preview == true
@@ -485,7 +481,7 @@ jobs:
       - name: Prepare checksum-verified Windows Remote Import helpers
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python ../scripts/prepare-remote-import-engines.py --target windows-x64
+        run: python ../scripts/prepare-remote-import-engines.py --target ${{ matrix.target }}-x64
 
       - name: Authenticode-sign Windows QA helpers
         if: runner.os == 'Windows' && inputs.signed_windows_preview == true
@@ -543,7 +539,7 @@ jobs:
       - name: Upload desktop preview bundles
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
+          name: terarelay-${{ matrix.target }}-x64-preview
           if-no-files-found: error
           retention-days: 14
           path: app/src-tauri/target/**/release/bundle/**/*

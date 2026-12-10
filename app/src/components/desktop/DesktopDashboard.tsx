@@ -251,6 +251,33 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         };
     }, [queryClient]);
 
+    useEffect(() => {
+        let unlisten: (() => void) | undefined;
+        let disposed = false;
+        void listen('drive-metadata-updated', () => {
+            void queryClient.invalidateQueries({ queryKey: ['drive-channel-file-paths'] });
+        }).then(stop => {
+            if (disposed) stop();
+            else unlisten = stop;
+        }).catch(error => console.warn('Could not subscribe to Drive metadata refresh:', error));
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, [queryClient]);
+
+    // A channel file scan lazily indexes Telegram manifests. Refresh the folder
+    // index once the listing is ready so remote placements can be resolved.
+    const refreshedDrivePathsFolderRef = useRef<number | null>(null);
+    useEffect(() => {
+        if (activeFolderId === null || isLoading || isFetching || error) return;
+        if (refreshedDrivePathsFolderRef.current === activeFolderId) return;
+        refreshedDrivePathsFolderRef.current = activeFolderId;
+        void queryClient.invalidateQueries({
+            queryKey: ['drive-channel-file-paths', activeFolderId],
+        });
+    }, [activeFolderId, isLoading, isFetching, error, queryClient]);
+
     // Keep file-array identity stable during transfer progress and unrelated UI updates.
     // The file explorer sorts/virtualizes this array; recreating it on every
     // dashboard render causes avoidable O(n log n) work and thumbnail updates.

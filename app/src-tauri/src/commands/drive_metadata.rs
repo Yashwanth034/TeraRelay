@@ -9,7 +9,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -436,6 +436,24 @@ pub fn init_drive_schema(conn: &sqlite::Connection) -> Result<(), String> {
             ON drive_file_entries(directory_id, trashed_at, display_name);
         CREATE INDEX IF NOT EXISTS idx_drive_file_entries_file
             ON drive_file_entries(file_id, trashed_at);
+
+        -- Keep remote folder placement until a lazy Telegram file-manifest scan
+        -- has indexed the corresponding logical_files row on this device.
+        CREATE TABLE IF NOT EXISTS drive_deferred_file_entries (
+            entry_id TEXT PRIMARY KEY,
+            file_id TEXT NOT NULL,
+            directory_id TEXT,
+            display_name TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            trashed_at INTEGER,
+            encryption_version INTEGER NOT NULL DEFAULT 0,
+            plaintext_size INTEGER,
+            crypto_id TEXT,
+            content_fingerprint TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_drive_deferred_file_entries_file
+            ON drive_deferred_file_entries(file_id);
 
         CREATE TABLE IF NOT EXISTS drive_pending_files (
             id TEXT PRIMARY KEY,
@@ -1326,6 +1344,177 @@ pub fn ensure_imported_layout(conn: &sqlite::Connection) -> Result<bool, String>
     ensure_imported_layout_scoped(conn, None)
 }
 
+/// Reconcile one lazily indexed Telegram file with any folder placement that
+/// arrived earlier in the Drive manifest. If no remote placement exists, create
+/// its normal imported channel entry. This keeps first-open channel scans cheap.
+pub(crate) fn ensure_imported_layout_for_file(
+    conn: &sqlite::Connection,
+    file_id: &str,
+) -> Result<bool, String> {
+    init_drive_schema(conn)?;
+    let materialized = materialize_deferred_drive_entry(conn, file_id)?;
+    let imported = ensure_imported_layout_scoped(conn, Some(file_id))?;
+    Ok(materialized || imported)
+}
+
+fn materialize_deferred_drive_entry(
+    conn: &sqlite::Connection,
+    file_id: &str,
+) -> Result<bool, String> {
+    type DeferredEntry = (
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+
+    let mut query = conn
+        .prepare(
+            "SELECT entry_id,file_id,directory_id,display_name,created_at,updated_at,
+                    trashed_at,encryption_version,plaintext_size,crypto_id,content_fingerprint
+             FROM drive_deferred_file_entries WHERE file_id = ?1",
+        )
+        .map_err(|error: sqlite::Error| error.to_string())?;
+    query
+        .bind((1, file_id))
+        .map_err(|error| error.to_string())?;
+    let mut deferred = Vec::<DeferredEntry>::new();
+    while let sqlite::State::Row = query.next().map_err(|error| error.to_string())? {
+        deferred.push((
+            query.read(0).map_err(|error| error.to_string())?,
+            query.read(1).map_err(|error| error.to_string())?,
+            query.read(2).map_err(|error| error.to_string())?,
+            query.read(3).map_err(|error| error.to_string())?,
+            query.read(4).map_err(|error| error.to_string())?,
+            query.read(5).map_err(|error| error.to_string())?,
+            query.read(6).map_err(|error| error.to_string())?,
+            query.read(7).map_err(|error| error.to_string())?,
+            query.read(8).map_err(|error| error.to_string())?,
+            query.read(9).map_err(|error| error.to_string())?,
+            query.read(10).map_err(|error| error.to_string())?,
+        ));
+    }
+    drop(query);
+
+    let mut changed = false;
+    for (
+        entry_id,
+        deferred_file_id,
+        directory_id,
+        display_name,
+        created_at,
+        updated_at,
+        trashed_at,
+        encryption_version,
+        plaintext_size,
+        crypto_id,
+        content_fingerprint,
+    ) in deferred
+    {
+        let mut file = conn
+            .prepare("SELECT 1 FROM logical_files WHERE file_id = ?1 LIMIT 1")
+            .map_err(|error: sqlite::Error| error.to_string())?;
+        file.bind((1, deferred_file_id.as_str()))
+            .map_err(|error| error.to_string())?;
+        let file_exists = file.next().map_err(|error| error.to_string())? == sqlite::State::Row;
+        drop(file);
+        if !file_exists {
+            continue;
+        }
+
+        if let Some(parent_id) = directory_id.as_deref() {
+            let mut parent = conn
+                .prepare("SELECT 1 FROM drive_directories WHERE id = ?1 LIMIT 1")
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            parent
+                .bind((1, parent_id))
+                .map_err(|error| error.to_string())?;
+            let parent_exists =
+                parent.next().map_err(|error| error.to_string())? == sqlite::State::Row;
+            drop(parent);
+            if !parent_exists {
+                continue;
+            }
+        }
+
+        conn.execute("SAVEPOINT drive_deferred_entry_materialize")
+            .map_err(|error| error.to_string())?;
+        let result = (|| {
+            let mut insert = conn
+                .prepare(
+                    "INSERT INTO drive_file_entries
+                     (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+                      encryption_version,plaintext_size,crypto_id,content_fingerprint)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(entry_id) DO UPDATE SET
+                       file_id=excluded.file_id,
+                       directory_id=excluded.directory_id,
+                       display_name=excluded.display_name,
+                       created_at=excluded.created_at,
+                       updated_at=excluded.updated_at,
+                       trashed_at=excluded.trashed_at,
+                       encryption_version=excluded.encryption_version,
+                       plaintext_size=excluded.plaintext_size,
+                       crypto_id=excluded.crypto_id,
+                       content_fingerprint=excluded.content_fingerprint",
+                )
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            insert
+                .bind((1, entry_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((2, deferred_file_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((3, directory_id.as_deref()))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((4, display_name.as_str()))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((5, created_at))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((6, updated_at))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((7, trashed_at))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((8, encryption_version))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((9, plaintext_size))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((10, crypto_id.as_deref()))
+                .map_err(|error| error.to_string())?;
+            insert
+                .bind((11, content_fingerprint.as_deref()))
+                .map_err(|error| error.to_string())?;
+            insert.next().map_err(|error| error.to_string())?;
+            let mut delete = conn
+                .prepare("DELETE FROM drive_deferred_file_entries WHERE entry_id = ?1")
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            delete
+                .bind((1, entry_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            delete.next().map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        crate::drive_posix::finish_savepoint(conn, "drive_deferred_entry_materialize", result)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// An ordinary completed upload only needs its own file and channel folder
 /// imported. Scanning every channel/file per upload grows quadratically across
 /// a large batch and is unnecessary; startup/recovery still uses the full pass.
@@ -1428,6 +1617,10 @@ fn ensure_imported_layout_scoped(
                    AND NOT EXISTS (
                        SELECT 1 FROM drive_file_entries AS mapped
                        WHERE mapped.file_id = f.file_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM drive_deferred_file_entries AS deferred
+                       WHERE deferred.file_id = f.file_id
                    )",
                 )
                 .map_err(|e: sqlite::Error| e.to_string())?;
@@ -7904,6 +8097,60 @@ fn merge_drive_manifests(
     Ok(merged)
 }
 
+fn defer_drive_manifest_entry(
+    conn: &sqlite::Connection,
+    entry: &DriveEntryRecord,
+) -> Result<(), String> {
+    let plaintext_size = entry
+        .plaintext_size
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| "Drive metadata plaintext size exceeds SQLite limits".to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO drive_deferred_file_entries
+             (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+              encryption_version,plaintext_size,crypto_id,content_fingerprint)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(entry_id) DO UPDATE SET
+               file_id=excluded.file_id,
+               directory_id=excluded.directory_id,
+               display_name=excluded.display_name,
+               created_at=excluded.created_at,
+               updated_at=excluded.updated_at,
+               trashed_at=excluded.trashed_at,
+               encryption_version=excluded.encryption_version,
+               plaintext_size=excluded.plaintext_size,
+               crypto_id=excluded.crypto_id,
+               content_fingerprint=excluded.content_fingerprint",
+        )
+        .map_err(|error: sqlite::Error| error.to_string())?;
+    stmt.bind((1, entry.entry_id.as_str()))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((2, entry.file_id.as_str()))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((3, entry.directory_id.as_deref()))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((4, entry.display_name.as_str()))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((5, entry.created_at))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((6, entry.updated_at))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((7, entry.trashed_at))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((8, entry.encryption_version as i64))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((9, plaintext_size))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((10, entry.crypto_id.as_deref()))
+        .map_err(|error| error.to_string())?;
+    stmt.bind((11, entry.content_fingerprint.as_deref()))
+        .map_err(|error| error.to_string())?;
+    stmt.next().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn apply_manifest(conn: &sqlite::Connection, manifest: &DriveManifestV1) -> Result<(), String> {
     apply_manifest_with_cursor(conn, manifest, None)
 }
@@ -7986,6 +8233,7 @@ fn apply_manifest_with_cursor(
             "DELETE FROM drive_symlinks;
              DELETE FROM drive_permissions WHERE node_kind != 'pending';
              DELETE FROM drive_file_entries;
+             DELETE FROM drive_deferred_file_entries;
              DELETE FROM drive_entries_v2;
              DELETE FROM drive_object_blocks;
              DELETE FROM drive_object_parts;
@@ -8184,9 +8432,10 @@ fn apply_manifest_with_cursor(
             );
             drop(exists);
             if !local_file_exists {
-                // Keep the canonical remote manifest intact. This entry will be
-                // materialized on a later sync after its logical-file manifest
-                // has been indexed on this device.
+                // The file manifest is fetched lazily from its Telegram channel.
+                // Preserve this remote placement until that logical_files row
+                // exists; dropping it here would flatten the file into channel root.
+                defer_drive_manifest_entry(conn, entry)?;
                 continue;
             }
 
@@ -8870,6 +9119,11 @@ fn notify_native_drive_metadata_changed(
     before: Option<&DriveManifestV1>,
     after: Option<&DriveManifestV1>,
 ) {
+    // The desktop channel feed shares this index on every OS. Windows no longer
+    // has an Explorer mount to trigger a later refresh, so notify the WebView
+    // whenever the persisted Drive namespace changes.
+    let _ = _app_handle.emit("drive-metadata-updated", ());
+
     #[cfg(target_os = "linux")]
     if let (Some(before), Some(after)) = (before, after) {
         if let Some(mount) = _app_handle.try_state::<crate::drive_mount::DriveMountState>() {
@@ -9640,6 +9894,106 @@ mod tests {
         );
         assert!(!paths.file_paths.contains_key("loose-file"));
         assert!(!paths.file_paths.contains_key("other-file"));
+    }
+
+    #[test]
+    fn remote_folder_placement_survives_until_lazy_channel_manifest_is_indexed() {
+        let db = memory_db();
+        let channel_id = "d".repeat(32);
+        db.execute(format!(
+            "INSERT INTO logical_channels
+             (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+             VALUES ('{channel_id}', 990, 'Remote Series', 'owner', 1, 1, 1)"
+        ))
+        .unwrap();
+
+        let mut remote = build_manifest(&db).unwrap();
+        remote.revision += 10;
+        let root_id = imported_directory_id(&channel_id);
+        let season_id = "c".repeat(32);
+        let file_id = "f".repeat(32);
+        let entry_id = "e".repeat(32);
+        remote.directories.push(DriveDirectoryRecord {
+            id: root_id.clone(),
+            parent_id: None,
+            name: "Remote Series".into(),
+            backing_logical_channel_id: Some(channel_id.clone()),
+            created_at: 1,
+            updated_at: 1,
+            trashed_at: None,
+        });
+        remote.directories.push(DriveDirectoryRecord {
+            id: season_id.clone(),
+            parent_id: Some(root_id),
+            name: "Season 01".into(),
+            backing_logical_channel_id: None,
+            created_at: 2,
+            updated_at: 2,
+            trashed_at: None,
+        });
+        remote.entries.push(DriveEntryRecord {
+            entry_id: entry_id.clone(),
+            file_id: file_id.clone(),
+            directory_id: Some(season_id.clone()),
+            display_name: "Episode 01.mkv".into(),
+            created_at: 3,
+            updated_at: 3,
+            encryption_version: 0,
+            plaintext_size: Some(123),
+            crypto_id: None,
+            content_fingerprint: None,
+            trashed_at: None,
+        });
+
+        apply_manifest(&db, &remote).unwrap();
+        ensure_imported_layout(&db).unwrap();
+        assert!(drive_snapshot(&db).unwrap().files.is_empty());
+        let mut deferred = db
+            .prepare(format!(
+                "SELECT COUNT(*) FROM drive_deferred_file_entries WHERE file_id='{file_id}'"
+            ))
+            .unwrap();
+        assert_eq!(deferred.next().unwrap(), sqlite::State::Row);
+        assert_eq!(deferred.read::<i64, _>(0).unwrap(), 1);
+
+        let mut file = db
+            .prepare(
+                "INSERT INTO logical_files
+             (file_id,logical_channel_id,first_message_id,display_name,total_size,
+              mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+             VALUES (?, ?, 321, 'Episode 01.mkv', 123,
+                     'video/x-matroska', 1, NULL, 1, 3, 'complete')",
+            )
+            .unwrap();
+        file.bind((1, file_id.as_str())).unwrap();
+        file.bind((2, channel_id.as_str())).unwrap();
+        file.next().unwrap();
+        assert!(ensure_imported_layout_for_file(&db, &file_id).unwrap());
+
+        let snapshot = drive_snapshot(&db).unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(
+            snapshot.files[0].directory_id.as_deref(),
+            Some(season_id.as_str())
+        );
+        let paths = drive_channel_file_paths(&db, &channel_id).unwrap();
+        assert_eq!(
+            paths.directories,
+            vec!["Season 01".to_string()],
+            "the remote folder name must remain visible after lazy file indexing"
+        );
+        assert_eq!(
+            paths.file_paths.get(&file_id).map(String::as_str),
+            Some("Season 01"),
+            "the episode must be restored inside its original folder"
+        );
+        let mut remaining = db
+            .prepare(format!(
+                "SELECT COUNT(*) FROM drive_deferred_file_entries WHERE file_id='{file_id}'"
+            ))
+            .unwrap();
+        assert_eq!(remaining.next().unwrap(), sqlite::State::Row);
+        assert_eq!(remaining.read::<i64, _>(0).unwrap(), 0);
     }
 
     #[test]

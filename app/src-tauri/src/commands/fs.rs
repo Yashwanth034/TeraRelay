@@ -7838,6 +7838,17 @@ async fn get_files_from_telegram(
                     let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
                     match crate::commands::logical_files::persist_manifest(&conn, &manifest) {
                         Ok(()) => {
+                            if let Err(error) =
+                                crate::commands::drive_metadata::ensure_imported_layout_for_file(
+                                    &conn,
+                                    &manifest.file_id,
+                                )
+                            {
+                                log::warn!(
+                                    "Could not reconcile folder placement for {}: {error}",
+                                    manifest.file_id,
+                                );
+                            }
                             active_remote_manifest_ids.insert(manifest.file_id);
                         }
                         Err(error) => log::warn!(

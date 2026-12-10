@@ -26,7 +26,7 @@ function harness(options={}){
  const context={
  setState:update=>{hookState=typeof update==='function'?update(hookState):update},
  validateNativeDriveMountStatus,
- authenticated:options.authenticated??true,isMobile:options.isMobile??false,
+ authenticated:options.authenticated??true,isMobile:options.isMobile??false,isWindowsPlatform:options.isWindowsPlatform??false,
  shouldDetachNativeDriveRef:detach,
  console:{warn:()=>{}},
  window:{
@@ -54,7 +54,7 @@ function harness(options={}){
  };
  const js=ts.transpileModule('const effect='+expression+';effect;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
  const cleanup=vm.runInNewContext(js,context)();
- return{calls,cleanup,timers,listeners,detach,state:()=>hookState,
+ return{calls,cleanup:typeof cleanup==='function'?cleanup:()=>{},timers,listeners,detach,state:()=>hookState,
   setMounted:v=>{mounted=v},tick:()=>{for(const fn of timers.values())fn()}};
 }
 (async()=>{
@@ -65,6 +65,7 @@ function harness(options={}){
  await test('healthy providers are not mounted twice',async()=>{const h=harness({mounted:true});await flush();h.tick();await flush();assert.ok(!h.calls.includes('cmd_drive_mount'));h.cleanup()});
  await test('signed-out and mobile sessions never start recovery',async()=>{for(const options of [{authenticated:false},{isMobile:true}]){const h=harness(options);await flush();assert.equal(h.calls.length,0);assert.equal(h.timers.size,0)}});
  await test('unsupported platforms never attempt a mount',async()=>{const h=harness({supported:false});await flush();assert.ok(!h.calls.includes('cmd_drive_mount'));h.cleanup()});
+ await test('Windows skips native Explorer mount polling',async()=>{const h=harness({isWindowsPlatform:true});await flush();assert.deepEqual(h.calls,[]);assert.equal(h.timers.size,0);h.cleanup()});
  await test('focus and timer checks cannot overlap an in-flight recovery',async()=>{const pending=deferred(),h=harness({status:()=>pending.promise});h.tick();h.listeners.get('focus')?.();assert.equal(h.calls.length,1);pending.resolve({supported:true,mounted:false});await flush();assert.equal(h.calls.filter(c=>c==='cmd_drive_mount').length,1);h.cleanup()});
  await test('cleanup cancels future checks and ignores a late status result',async()=>{const pending=deferred(),h=harness({status:()=>pending.promise});h.cleanup();pending.resolve({supported:true,mounted:false});await flush();assert.ok(!h.calls.includes('cmd_drive_mount'));assert.equal(h.timers.size,0);assert.equal(h.listeners.size,0)});
  await test('a late mount after sign-out is detached',async()=>{const pending=deferred(),h=harness({mount:()=>pending.promise});await flush();h.detach.current=true;h.cleanup();pending.resolve({mounted:true});await flush();assert.equal(h.calls.filter(c=>c==='cmd_drive_unmount').length,1)});

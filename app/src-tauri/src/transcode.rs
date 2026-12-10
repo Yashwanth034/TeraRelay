@@ -678,6 +678,32 @@ impl TranscodeManager {
 
 // ── FFmpeg Detection ────────────────────────────────────────────────────
 
+/// Places a normal Windows FFmpeg install shows up when it is not on PATH.
+pub fn windows_ffmpeg_candidates(
+    executable_dir: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = executable_dir {
+        paths.push(dir.join("ffmpeg.exe"));
+    }
+    for root in [program_files, program_files_x86].into_iter().flatten() {
+        paths.push(root.join("ffmpeg").join("bin").join("ffmpeg.exe"));
+    }
+    if let Some(local) = local_app_data {
+        paths.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe"),
+        );
+    }
+    paths
+}
+
 /// Detect FFmpeg availability. Tries sidecar first, then PATH.
 pub async fn detect_ffmpeg(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
     // 1. Try sidecar binary in the app's resource directory
@@ -707,7 +733,36 @@ pub async fn detect_ffmpeg(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
 
-    // 2. Fallback to PATH
+    // 2. Windows installs that are not on PATH, including a copy beside the app.
+    #[cfg(target_os = "windows")]
+    {
+        let executable_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let candidates = windows_ffmpeg_candidates(
+            executable_dir.as_deref(),
+            std::env::var_os("ProgramFiles").as_deref().map(Path::new),
+            std::env::var_os("ProgramFiles(x86)").as_deref().map(Path::new),
+            std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        );
+        for candidate in candidates {
+            if !candidate.exists() {
+                continue;
+            }
+            match test_ffmpeg(&candidate).await {
+                Ok(true) => {
+                    log::info!("Transcode: Found FFmpeg at {:?}", candidate);
+                    return Some(candidate);
+                }
+                Ok(false) => {
+                    log::warn!("Transcode: FFmpeg at {:?} failed the version check", candidate)
+                }
+                Err(error) => log::warn!("Transcode: FFmpeg at {:?} could not run: {error}", candidate),
+            }
+        }
+    }
+
+    // 3. Fallback to PATH
     match test_ffmpeg(Path::new("ffmpeg")).await {
         Ok(true) => {
             log::info!("Transcode: Found FFmpeg on PATH");
@@ -2461,6 +2516,23 @@ pub fn configure_hls_routes(cfg: &mut web::ServiceConfig) {
 mod playback_manager_tests {
     use super::*;
     use std::any::TypeId;
+
+    #[test]
+    fn windows_ffmpeg_search_includes_the_app_folder_and_a_normal_install() {
+        let paths = windows_ffmpeg_candidates(
+            Some(Path::new(r"C:\Users\yash\AppData\Local\TeraRelay")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+            Some(Path::new(r"C:\Users\yash\AppData\Local")),
+        );
+        assert!(paths.iter().any(|path| path.ends_with("ffmpeg.exe")));
+        assert!(paths.iter().any(|path| {
+            path.ends_with(Path::new("ffmpeg").join("bin").join("ffmpeg.exe"))
+        }));
+        assert!(paths
+            .iter()
+            .any(|path| path.ends_with(Path::new("WinGet").join("Links").join("ffmpeg.exe"))));
+    }
 
     fn assert_capability_state<T: Send + Sync + 'static, F>(
         _: impl Fn(tauri::State<'static, T>, tauri::AppHandle) -> F,

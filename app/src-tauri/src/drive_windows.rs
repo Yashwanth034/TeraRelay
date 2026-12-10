@@ -8,11 +8,20 @@ use crate::db::DbConnection;
 use crate::drive_fs_core::{
     align_provider_read_range, decode_provider_identity, encode_provider_identity,
     plan_offline_projection_recovery, provider_range_covers, validate_windows_path_component,
-    windows_volume_target_path, DriveFsCore, DriveFsError, DriveLocalProjectionRecord, DriveNodeId,
+    windows_explorer_name, windows_symlink_stays_in_drive, windows_volume_target_path, DriveFsCore,
+    DriveFsError, DriveLocalProjectionRecord, DriveNodeId,
     DriveNodeKind, DriveNodeMetadata, DriveOfflineProjectionAction, DriveProjectionRecord,
     MAX_PROVIDER_IDENTITY_BYTES,
 };
 use crate::drive_mount::{build_drive_fs_core, DriveMountState};
+
+fn reject_read_only(mount_state: &DriveMountState) -> Result<(), String> {
+    if mount_state.safe_mount_read_only() {
+        Err("TeraRelay Drive is in read-only mode".to_string())
+    } else {
+        Ok(())
+    }
+}
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -40,6 +49,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 const HYDRATION_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const HYDRATION_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
+const HYDRATION_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 const LOCAL_IMPORT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PROVIDER_GUID: GUID = GUID::from_u128(0x7c8cc9b6_4f17_4bb4_918d_8a0d4b420301);
 const PROVIDER_NAME: &str = "TeraRelay";
@@ -73,12 +84,22 @@ impl Drop for ActiveHydrationGuard {
     }
 }
 
+struct HydrationWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
 struct WindowsCallbackContext {
     core: DriveFsCore,
     db_pool: DbConnection,
+    mount_state: DriveMountState,
     root: PathBuf,
     active_hydrations: Arc<Mutex<HashMap<i64, ActiveHydration>>>,
     provider_delete_suppression: Arc<Mutex<HashMap<DriveNodeId, Instant>>>,
+    // The next Explorer or VLC read usually continues where the last one
+    // stopped. Keep that window so it does not go back to Telegram.
+    hydration_cache: Mutex<HashMap<DriveNodeId, HydrationWindow>>,
+    hydration_cache_bytes: Mutex<usize>,
 }
 
 struct WindowsDriveProvider {
@@ -445,12 +466,11 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
         FsMetadata: metadata_to_fs(item),
         FileIdentity: identity.as_ptr().cast(),
         FileIdentityLength: identity.len() as u32,
-        Flags: if item.kind == DriveNodeKind::Directory {
-            CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
-                | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
-        } else {
-            CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
-        },
+        // A directory marked fully populated at creation rejects every child
+        // created afterwards. Explorer then shows an empty folder even though
+        // the files are still in the Drive. Children are added first, and the
+        // directory is sealed only after that walk finishes.
+        Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
         ..Default::default()
     };
     let parent_wide = wide_path(parent);
@@ -468,11 +488,93 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
             item.name
         )
     })?;
+    if info.Result.is_err() {
+        return Err(format!(
+            "Could not create Windows Drive placeholder {}: {}",
+            item.name, info.Result
+        ));
+    }
     Ok(true)
+}
+
+fn set_directory_population(path: &Path, allow_children: bool) -> Result<(), String> {
+    let path_wide = wide_path(path);
+    let handle = unsafe {
+        CfOpenFileWithOplock(PCWSTR(path_wide.as_ptr()), CF_OPEN_FILE_FLAG_WRITE_ACCESS)
+    }
+    .map_err(|error| format!("Could not open Windows Drive directory {}: {error}", path.display()))?;
+    let flags = if allow_children {
+        CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION
+    } else {
+        CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
+    };
+    let result = unsafe {
+        CfUpdatePlaceholder(handle, None, None, 0, None, flags, None, None)
+    };
+    unsafe { CfCloseHandle(handle) };
+    result.map_err(|error| {
+        format!(
+            "Could not update Windows Drive directory population {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn project_directory_symlinks(
+    db_pool: &DbConnection,
+    parent_id: &DriveNodeId,
+    parent_path: &Path,
+    depth: usize,
+    used_names: &mut HashSet<String>,
+) -> Result<(), String> {
+    let parent_directory = match parent_id {
+        DriveNodeId::Root => None,
+        DriveNodeId::Directory(id) => Some(id.clone()),
+        _ => return Ok(()),
+    };
+    let links = match db_pool.lock() {
+        Ok(conn) => match crate::drive_posix::load_symlinks(&conn, false) {
+            Ok(links) => links,
+            Err(error) => {
+                log::warn!("Windows Drive links were not projected: {error}");
+                return Ok(());
+            }
+        },
+        Err(_) => {
+            log::warn!("Windows Drive links were not projected because the database is locked");
+            return Ok(());
+        }
+    };
+    for link in links {
+        if link.directory_id != parent_directory || link.trashed_at.is_some() {
+            continue;
+        }
+        if !windows_symlink_stays_in_drive(depth, &link.target) {
+            log::warn!(
+                "Skipping Windows Drive link that would leave the Drive folder: {}",
+                link.display_name
+            );
+            continue;
+        }
+        let name = windows_explorer_name(&link.display_name, used_names, &link.id);
+        let destination = parent_path.join(&name);
+        if destination.exists() {
+            continue;
+        }
+        if let Err(error) = std::os::windows::fs::symlink_file(&link.target, &destination) {
+            log::warn!(
+                "Could not create Windows Drive link {} -> {}: {error}",
+                name,
+                link.target
+            );
+        }
+    }
+    Ok(())
 }
 
 fn project_remote_tree(
     core: &DriveFsCore,
+    db_pool: &DbConnection,
     parent_id: &DriveNodeId,
     parent_path: &Path,
     depth: usize,
@@ -495,50 +597,42 @@ fn project_remote_tree(
     }
     *projected_items = next_count;
 
-    let mut name_counts = HashMap::<String, usize>::new();
-    for item in &items {
-        if validate_windows_path_component(&item.name).is_ok() {
-            *name_counts.entry(item.name.to_lowercase()).or_default() += 1;
-        }
-    }
+    let mut used_names = HashSet::new();
+    let planned: Vec<_> = items
+        .into_iter()
+        .map(|mut item| {
+            let identity = format!("{:?}", item.id);
+            item.name = windows_explorer_name(&item.name, &mut used_names, &identity);
+            item
+        })
+        .collect();
 
-    for item in items {
-        if let Err(error) = validate_windows_path_component(&item.name) {
-            log::warn!(
-                "Skipping Windows Drive item that cannot be represented in Explorer ({}): {error}",
-                item.name
-            );
-            continue;
-        }
-        if name_counts
-            .get(&item.name.to_lowercase())
-            .copied()
-            .unwrap_or_default()
-            > 1
-        {
-            log::warn!(
-                "Skipping case-colliding Windows Drive item; Windows directory names are case-insensitive: {}",
-                item.name
-            );
-            continue;
-        }
-        if item.kind == DriveNodeKind::Directory && !create_placeholder(parent_path, &item)? {
-            continue;
-        }
+    for item in planned {
         if item.kind == DriveNodeKind::File {
             create_placeholder(parent_path, &item)?;
         }
         if item.kind == DriveNodeKind::Directory {
-            project_remote_tree(
+            if !create_placeholder(parent_path, &item)? {
+                continue;
+            }
+            let child = parent_path.join(&item.name);
+            // Open the directory for new children before creating them. An
+            // earlier mount may already have sealed it while it was empty.
+            set_directory_population(&child, true)?;
+            let projected = project_remote_tree(
                 core,
+                db_pool,
                 &item.id,
-                &parent_path.join(&item.name),
+                &child,
                 depth + 1,
                 projected_items,
-            )?;
+            );
+            let sealed = set_directory_population(&child, false);
+            projected?;
+            sealed?;
         }
     }
-    Ok(())
+    project_directory_symlinks(db_pool, parent_id, parent_path, depth, &mut used_names)
 }
 
 fn is_not_a_cloud_file_error(code: u32) -> bool {
@@ -760,7 +854,13 @@ fn resolve_parent(
     ))
 }
 
-fn ingest_local_file(core: &DriveFsCore, root: &Path, path: &Path) -> Result<(), String> {
+fn ingest_local_file(
+    core: &DriveFsCore,
+    mount_state: &DriveMountState,
+    root: &Path,
+    path: &Path,
+) -> Result<(), String> {
+    reject_read_only(mount_state)?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("Could not inspect local Windows Drive file: {e}"))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -900,7 +1000,13 @@ fn mark_local_item_in_sync(
     result.map_err(|e| format!("Could not mark local Windows Drive item in sync: {e}"))
 }
 
-fn ingest_local_directory(core: &DriveFsCore, root: &Path, path: &Path) -> Result<(), String> {
+fn ingest_local_directory(
+    core: &DriveFsCore,
+    mount_state: &DriveMountState,
+    root: &Path,
+    path: &Path,
+) -> Result<(), String> {
+    reject_read_only(mount_state)?;
     let reparse = is_reparse_point(path)?;
     if reparse {
         return Ok(());
@@ -1140,6 +1246,7 @@ fn projection_path(root: &Path, components: &[String]) -> Result<PathBuf, String
 
 fn ingest_local_directories_only(
     core: &DriveFsCore,
+    mount_state: &DriveMountState,
     root: &Path,
     directory: &Path,
     depth: usize,
@@ -1164,9 +1271,9 @@ fn ingest_local_directories_only(
                 continue;
             }
         } else {
-            ingest_local_directory(core, root, &path)?;
+            ingest_local_directory(core, mount_state, root, &path)?;
         }
-        ingest_local_directories_only(core, root, &path, depth + 1)?;
+        ingest_local_directories_only(core, mount_state, root, &path, depth + 1)?;
     }
     Ok(())
 }
@@ -1299,6 +1406,7 @@ fn prune_stale_placeholders(
 
 fn walk_local(
     core: &DriveFsCore,
+    mount_state: &DriveMountState,
     root: &Path,
     directory: &Path,
     depth: usize,
@@ -1322,13 +1430,13 @@ fn walk_local(
             continue;
         }
         if metadata.is_dir() {
-            ingest_local_directory(core, root, &path)?;
+            ingest_local_directory(core, mount_state, root, &path)?;
             // Recurse through both existing provider placeholders and directories
             // that were created while TeraRelay was offline. A clean placeholder
             // directory can still contain a dirty descendant from an offline edit.
-            walk_local(core, root, &path, depth + 1)?;
+            walk_local(core, mount_state, root, &path, depth + 1)?;
         } else if metadata.is_file() {
-            ingest_local_file(core, root, &path)?;
+            ingest_local_file(core, mount_state, root, &path)?;
         }
     }
     Ok(())
@@ -1336,6 +1444,7 @@ fn walk_local(
 
 pub(crate) fn reconcile_local_tree(
     core: &DriveFsCore,
+    mount_state: &DriveMountState,
     root: &Path,
     db_pool: &DbConnection,
 ) -> Result<(), String> {
@@ -1356,18 +1465,31 @@ pub(crate) fn reconcile_local_tree(
                 .to_string(),
         );
     }
-    ingest_local_directories_only(core, root, root, 0)?;
+    ingest_local_directories_only(core, mount_state, root, root, 0)?;
     apply_offline_projection_actions(core, root, baseline.as_deref().unwrap_or(&[]), &actions)?;
-    walk_local(core, root, root, 0)?;
+    walk_local(core, mount_state, root, root, 0)?;
     // Before CfConnectSyncRoot there are no provider callbacks to suppress.
     prune_stale_placeholders(core, root, root, 0, None)?;
     let mut projected_items = 0;
-    project_remote_tree(core, &DriveNodeId::Root, root, 0, &mut projected_items)?;
+    project_remote_tree(
+        core,
+        db_pool,
+        &DriveNodeId::Root,
+        root,
+        0,
+        &mut projected_items,
+    )?;
     save_projection_ledger(db_pool, &collect_remote_projection(core)?)
 }
 
 fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), String> {
-    walk_local(&context.core, &context.root, &context.root, 0)?;
+    walk_local(
+        &context.core,
+        &context.mount_state,
+        &context.root,
+        &context.root,
+        0,
+    )?;
     prune_stale_placeholders(
         &context.core,
         &context.root,
@@ -1378,6 +1500,7 @@ fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), Stri
     let mut projected_items = 0;
     project_remote_tree(
         &context.core,
+        &context.db_pool,
         &DriveNodeId::Root,
         &context.root,
         0,
@@ -1386,7 +1509,12 @@ fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), Stri
     save_projection_ledger(&context.db_pool, &collect_remote_projection(&context.core)?)
 }
 
-fn process_watcher_event(core: &DriveFsCore, root: &Path, event: Event) {
+fn process_watcher_event(
+    core: &DriveFsCore,
+    mount_state: &DriveMountState,
+    root: &Path,
+    event: Event,
+) {
     if matches!(event.kind, EventKind::Access(_)) {
         return;
     }
@@ -1406,9 +1534,9 @@ fn process_watcher_event(core: &DriveFsCore, root: &Path, event: Event) {
                 return Ok(());
             }
             if meta.is_dir() {
-                ingest_local_directory(core, root, &path)
+                ingest_local_directory(core, mount_state, root, &path)
             } else if meta.is_file() {
-                ingest_local_file(core, root, &path)
+                ingest_local_file(core, mount_state, root, &path)
             } else {
                 Ok(())
             }
@@ -1421,6 +1549,7 @@ fn process_watcher_event(core: &DriveFsCore, root: &Path, event: Event) {
 
 fn start_watcher(
     core: DriveFsCore,
+    mount_state: DriveMountState,
     root: PathBuf,
 ) -> Result<(RecommendedWatcher, Arc<AtomicBool>, JoinHandle<()>), String> {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -1439,7 +1568,7 @@ fn start_watcher(
             let _backend = WINDOWS_WATCHER_BACKEND;
             while thread_running.load(Ordering::SeqCst) {
                 match rx.recv_timeout(Duration::from_millis(400)) {
-                    Ok(Ok(event)) => process_watcher_event(&core, &root, event),
+                    Ok(Ok(event)) => process_watcher_event(&core, &mount_state, &root, event),
                     Ok(Err(error)) => log::warn!("Windows Drive watcher error: {error}"),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1533,6 +1662,48 @@ fn callback_failure_range(
     .ok()
 }
 
+fn cached_hydration(
+    context: &WindowsCallbackContext,
+    id: &DriveNodeId,
+    offset: u64,
+    take: u64,
+) -> Option<Vec<u8>> {
+    let cache = context.hydration_cache.lock().ok()?;
+    let window = cache.get(id)?;
+    if offset < window.start {
+        return None;
+    }
+    let start = usize::try_from(offset - window.start).ok()?;
+    let end = start.checked_add(usize::try_from(take).ok()?)?;
+    if end > window.bytes.len() {
+        return None;
+    }
+    Some(window.bytes[start..end].to_vec())
+}
+
+fn store_hydration(
+    context: &WindowsCallbackContext,
+    id: &DriveNodeId,
+    offset: u64,
+    bytes: Vec<u8>,
+) {
+    let Ok(mut total) = context.hydration_cache_bytes.lock() else {
+        return;
+    };
+    let Ok(mut cache) = context.hydration_cache.lock() else {
+        return;
+    };
+    if let Some(previous) = cache.remove(id) {
+        *total = total.saturating_sub(previous.bytes.len());
+    }
+    if total.saturating_add(bytes.len()) > HYDRATION_CACHE_LIMIT {
+        cache.clear();
+        *total = 0;
+    }
+    *total = total.saturating_add(bytes.len());
+    cache.insert(id.clone(), HydrationWindow { start: offset, bytes });
+}
+
 fn hydrate_request(
     info: &CF_CALLBACK_INFO,
     parameters: &CF_CALLBACK_PARAMETERS,
@@ -1600,10 +1771,26 @@ fn hydrate_request(
             return Ok(());
         }
         let take = (end - offset).min(HYDRATION_CHUNK_BYTES);
-        let bytes = context
-            .core
-            .read_snapshot_versioned(&id, &metadata, offset, take)
-            .map_err(|e| e.to_string())?;
+        let bytes = if let Some(hit) = cached_hydration(context, &id, offset, take) {
+            hit
+        } else {
+            let remaining = metadata.size.saturating_sub(offset);
+            let prefetch = (end - offset)
+                .clamp(take, HYDRATION_PREFETCH_BYTES)
+                .min(remaining.max(take));
+            let prefetched = context
+                .core
+                .read_snapshot_versioned(&id, &metadata, offset, prefetch)
+                .map_err(|e| e.to_string())?;
+            if prefetched.is_empty() && take != 0 {
+                return Err(
+                    "TeraRelay Drive hydration reached an unexpected end of file".to_string(),
+                );
+            }
+            store_hydration(context, &id, offset, prefetched.clone());
+            let deliver = (take as usize).min(prefetched.len());
+            prefetched[..deliver].to_vec()
+        };
         if bytes.is_empty() && take != 0 {
             return Err("TeraRelay Drive hydration reached an unexpected end of file".to_string());
         }
@@ -1742,6 +1929,7 @@ unsafe extern "system" fn rename_callback(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         (|| -> Result<(), String> {
             let context = unsafe { callback_context(info) }?;
+            reject_read_only(&context.mount_state)?;
             let id = unsafe { callback_identity(info) }?;
             let rename = unsafe { (*parameters).Anonymous.Rename };
             let target = rename
@@ -1791,6 +1979,7 @@ unsafe extern "system" fn delete_callback(
             if consume_provider_delete_suppression(&context.provider_delete_suppression, &id) {
                 return Ok(());
             }
+            reject_read_only(&context.mount_state)?;
             let metadata = context.core.metadata(&id).map_err(|e| e.to_string())?;
             match metadata.kind {
                 DriveNodeKind::Directory => context
@@ -1833,16 +2022,19 @@ pub(crate) fn connect(
     let core = build_drive_fs_core(app_handle, mount_state, db_pool, telegram_state)?;
     // Recover local edits before any missing remote path is projected. This is
     // the reconnect/full-scan loss-recovery gate for ReadDirectoryChangesW.
-    reconcile_local_tree(&core, &root, db_pool)?;
+    reconcile_local_tree(&core, mount_state, &root, db_pool)?;
 
     let active_hydrations = Arc::new(Mutex::new(HashMap::new()));
     let provider_delete_suppression = Arc::new(Mutex::new(HashMap::new()));
     let context = Box::new(WindowsCallbackContext {
         core: core.clone(),
         db_pool: db_pool.clone(),
+        mount_state: mount_state.clone(),
         root: root.clone(),
         active_hydrations,
         provider_delete_suppression,
+        hydration_cache: Mutex::new(HashMap::new()),
+        hydration_cache_bytes: Mutex::new(0),
     });
     let callbacks = [
         CF_CALLBACK_REGISTRATION {
@@ -1883,7 +2075,7 @@ pub(crate) fn connect(
     }
     .map_err(|e| format!("Could not connect TeraRelay Windows Cloud Files provider: {e}"))?;
 
-    let (watcher, running, worker) = match start_watcher(core, root.clone()) {
+    let (watcher, running, worker) = match start_watcher(core, mount_state.clone(), root.clone()) {
         Ok(value) => value,
         Err(error) => {
             let _ = unsafe { CfDisconnectSyncRoot(connection_key) };

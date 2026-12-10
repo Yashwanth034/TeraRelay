@@ -63,6 +63,46 @@ impl DiskCacheIntervals {
     }
 }
 
+/// Windows `set_len` reserves every byte of a normal file. Playback caches are
+/// the size of the movie, so that reservation stalls VLC and mpv and fills the
+/// disk when the next video opens. A sparse file stores only played ranges.
+#[cfg(windows)]
+fn enable_sparse_playback_cache(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            handle: *mut std::ffi::c_void,
+            code: u32,
+            input: *const u8,
+            input_size: u32,
+            output: *mut u8,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as *mut std::ffi::c_void,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Durable partial cache for Android's loopback playback stream. Bytes fetched
 /// from Telegram are written once into one sparse file and reused by later
 /// range requests, so seeking does not repeatedly hit Telegram. A complete
@@ -120,6 +160,14 @@ impl StreamDiskCache {
             .truncate(true)
             .open(&staging_path)
             .map_err(|error| format!("Could not create playback cache: {error}"))?;
+        // Windows allocates a normal file's full length on set_len. A movie
+        // would be reserved on disk before the first frame, so opening VLC or
+        // mpv stalls and switching videos fills the disk. A sparse file keeps
+        // only the ranges that were actually played. Linux already treats
+        // set_len as sparse and is left unchanged.
+        #[cfg(windows)]
+        enable_sparse_playback_cache(&file)
+            .map_err(|error| format!("Could not make the playback cache sparse: {error}"))?;
         file.set_len(total)
             .map_err(|error| format!("Could not size playback cache: {error}"))?;
 
@@ -1078,6 +1126,24 @@ impl PartCache {
 #[cfg(test)]
 mod disk_cache_tests {
     use super::*;
+
+    #[test]
+    fn windows_playback_cache_is_sparse_before_the_movie_length_is_reserved() {
+        let source = include_str!("logical_stream.rs");
+        let open = source
+            .split_once("pub async fn open(")
+            .unwrap()
+            .1
+            .split_once("pub fn total(")
+            .unwrap()
+            .0;
+        let sparse = open
+            .find("enable_sparse_playback_cache(&file)")
+            .expect("sparse conversion");
+        let reserve = open.find("set_len(total)").expect("length reservation");
+        assert!(sparse < reserve);
+        assert!(open.contains("#[cfg(windows)]"));
+    }
 
     #[test]
     fn native_players_and_head_probes_never_wait_for_fmp4_tail_index() {

@@ -83,12 +83,12 @@ use tokio::sync::Mutex;
 pub mod api_routes;
 pub mod db;
 mod download_output;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod drive_bulk_export;
 pub mod drive_crypto;
 pub mod drive_fs_core;
 mod drive_health;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod drive_integrity_ledger;
 mod drive_lookup;
 pub mod drive_mount;
@@ -669,9 +669,17 @@ pub fn run() {
                 Err(error) => log::warn!("Native Drive recovery monitor unavailable: {error}"),
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if desktop_background::background_start_requested() {
                 desktop_autostart::start_background_telegram_session(app.handle());
+            }
+            #[cfg(target_os = "windows")]
+            if desktop_background::background_start_requested() {
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(error) = window.hide() {
+                        log::warn!("Could not hide the Windows sign-in Drive window: {error}");
+                    }
+                }
             }
 
             // Remove only video-cache artifacts from a previous process. Active
@@ -908,23 +916,23 @@ pub fn run() {
             drive_pending_rescue::cmd_drive_rescue_candidates,
             drive_pending_rescue::cmd_drive_rescue_export,
             drive_pending_rescue::cmd_drive_rescue_restore,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_bulk_export::cmd_drive_bulk_export_start,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_bulk_export::cmd_drive_bulk_export_status,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_bulk_export::cmd_drive_bulk_export_cancel,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_integrity_ledger::cmd_drive_integrity_ledger_info,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_integrity_ledger::cmd_drive_integrity_ledger_status,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_integrity_ledger::cmd_drive_integrity_ledger_start,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_integrity_ledger::cmd_drive_integrity_ledger_cancel,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_mount::safe_mode::cmd_drive_safe_mount_status,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_mount::safe_mode::cmd_drive_safe_mount_set,
             #[cfg(target_os = "linux")]
             drive_mount::transfer_center::cmd_drive_transfer_snapshot,

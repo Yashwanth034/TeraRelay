@@ -78,9 +78,12 @@ export function DriveSafeMode({ active }: { active: boolean }) {
     }
   };
 
-  let supported = false;
-  try { supported = osType() === 'linux'; } catch { /* unsupported platform */ }
-  if (!supported) return null;
+  let platform: 'linux' | 'windows' | null = null;
+  try {
+    const os = osType();
+    if (os === 'linux' || os === 'windows') platform = os;
+  } catch { /* unsupported platform */ }
+  if (!platform) return null;
 
   return (
     <section aria-label="Drive Safe Read-Only Mount" className="tr-setting-row space-y-3 p-3">
@@ -105,9 +108,9 @@ export function DriveSafeMode({ active }: { active: boolean }) {
       {open && (
         <div className="space-y-3 border-t border-telegram-border pt-3">
           <p className="text-xs text-telegram-subtext">
-            Applies only to writes through this app's Linux FUSE mount. It does not lock all TeraRelay
-            Settings commands, change Telegram permissions, or create a cloud snapshot.
-            Already-running uploads may finish after enabling protection.
+            {platform === 'windows'
+              ? 'Applies to changes made in the Windows Drive folder. It does not lock all TeraRelay Settings commands, change Telegram permissions, or create a cloud snapshot. Already-running uploads may finish after enabling protection.'
+              : 'Applies only to writes through this app\'s Linux FUSE mount. It does not lock all TeraRelay Settings commands, change Telegram permissions, or create a cloud snapshot. Already-running uploads may finish after enabling protection.'}
           </p>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button type="button" className={control} disabled={busy} onClick={() => void refresh()}>
@@ -127,8 +130,9 @@ export function DriveSafeMode({ active }: { active: boolean }) {
             {' · '}session-only setting
           </p>}
           {status?.read_only && <p className="text-xs text-telegram-subtext">
-            FUSE create, write, truncate, rename, folder changes and deletion now return read-only filesystem errors.
-            Background staged-upload retries are deferred until you restore writable mode.
+            {platform === 'windows'
+              ? 'Creating, renaming and deleting files in the Windows Drive is blocked. Already-running uploads may finish.'
+              : 'FUSE create, write, truncate, rename, folder changes and deletion now return read-only filesystem errors. Background staged-upload retries are deferred until you restore writable mode.'}
           </p>}
           {notice && <p role="status" className="rounded border border-telegram-border p-2 text-xs text-telegram-text">{notice}</p>}
           {error && <p role="alert" className="rounded border border-red-500/40 p-2 text-xs text-red-400">{error}</p>}

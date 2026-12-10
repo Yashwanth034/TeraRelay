@@ -10,13 +10,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -235,7 +230,12 @@ fn check_snapshot(
 
 /// Open each component relative to the mount directory descriptor. A malicious
 /// symlink in an imported metadata path can never redirect export to host data.
+#[cfg(target_os = "linux")]
 fn open_beneath(root: &Path, names: &[String]) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
     if names.is_empty() {
         return Err("Drive selection has no file path".into());
     }
@@ -271,6 +271,36 @@ fn open_beneath(root: &Path, names: &[String]) -> Result<File, String> {
         node = child;
     }
     Ok(node)
+}
+
+#[cfg(target_os = "windows")]
+fn open_beneath(root: &Path, names: &[String]) -> Result<File, String> {
+    if names.is_empty() {
+        return Err("Drive selection has no file path".into());
+    }
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|error| format!("Drive mount is unavailable: {error}"))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err("Drive mount is unavailable".into());
+    }
+    let mut current = root.to_path_buf();
+    for (index, part) in names.iter().enumerate() {
+        if validate_drive_name(part).is_err() {
+            return Err("Unsafe Drive file path component".into());
+        }
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(|error| {
+            format!("Could not safely open selected Drive file: {error}")
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err("A selected Drive path changed into a non-file or symbolic link".into());
+        }
+        let leaf = index + 1 == names.len();
+        if (leaf && !meta.is_file()) || (!leaf && !meta.is_dir()) {
+            return Err("A selected Drive path changed into a non-file or symbolic link".into());
+        }
+    }
+    File::open(&current).map_err(|error| format!("Could not safely open selected Drive file: {error}"))
 }
 
 struct Uncommitted(Vec<PathBuf>);
@@ -312,11 +342,15 @@ fn destination_guard(
 }
 
 fn new_private(path: &Path) -> Result<File, String> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options
         .open(path)
         .map_err(|e| format!("Could not create private ZIP temporary file: {e}"))
 }

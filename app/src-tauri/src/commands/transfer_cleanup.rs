@@ -1,5 +1,50 @@
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+fn push_unique(values: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !values.iter().any(|existing| existing == value) {
+        values.push(value.to_string());
+    }
+}
+
+fn is_windows_drive_path(destination: &str) -> bool {
+    let bytes = destination.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Resume files are named from the path stored when the download started.
+/// On Windows that path is the canonical `\\?\` form, while Cancel still has
+/// the plain path the user picked. Both have to find the same partials.
+pub fn path_identity_variants(destination: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    push_unique(&mut variants, destination);
+    if let Some(stripped) = destination.strip_prefix(r"\\?\") {
+        push_unique(&mut variants, stripped);
+    } else if is_windows_drive_path(destination) {
+        push_unique(&mut variants, &format!(r"\\?\{destination}"));
+    }
+    let path = Path::new(destination);
+    if let (Some(parent), Some(name)) = (
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()),
+        path.file_name(),
+    ) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            if let Some(text) = canonical_parent.join(name).to_str() {
+                push_unique(&mut variants, text);
+                if let Some(stripped) = text.strip_prefix(r"\\?\") {
+                    push_unique(&mut variants, stripped);
+                } else if is_windows_drive_path(text) {
+                    push_unique(&mut variants, &format!(r"\\?\{text}"));
+                }
+            }
+        }
+    }
+    variants
+}
 
 /// Stable artifact prefix shared by staged downloads and their resume journals.
 /// It is derived only from data the UI already knows, so dismissed transfers can
@@ -87,7 +132,19 @@ pub fn cleanup_transfer_partials(
     if !parent.is_dir() {
         return Ok(0);
     }
-    let hash = transfer_partial_prefix(destination, transfer_id);
+    let mut removed = 0;
+    let mut seen = HashSet::new();
+    for identity in path_identity_variants(destination) {
+        let hash = transfer_partial_prefix(&identity, transfer_id);
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        removed += remove_partials_with_hash(parent, &hash)?;
+    }
+    Ok(removed)
+}
+
+fn remove_partials_with_hash(parent: &Path, hash: &str) -> Result<usize, String> {
     let prefixes = [
         format!(".terarelay-download-{hash}-"),
         format!(".terarelay-resume-{hash}"),
@@ -256,6 +313,29 @@ mod tests {
     #[test]
     fn cleanup_without_a_destination_is_a_no_op() {
         assert_eq!(cleanup_transfer_partials(None, "transfer-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn windows_plain_path_matches_the_verbatim_resume_name() {
+        let plain = r"C:\Users\yash\Videos\Movie.mkv";
+        let stored = r"\\?\C:\Users\yash\Videos\Movie.mkv";
+        let variants = path_identity_variants(plain);
+        assert!(variants.iter().any(|value| value == stored));
+        assert!(path_identity_variants(stored).iter().any(|value| value == plain));
+
+        let root = temp_dir("verbatim-match");
+        let hash = transfer_partial_prefix(stored, "transfer-a");
+        let stage = root.join(format!(".terarelay-resume-{hash}.part"));
+        let journal = root.join(format!(".terarelay-resume-{hash}.sqlite"));
+        let finished = root.join("Movie.mkv");
+        std::fs::write(&stage, b"partial").unwrap();
+        std::fs::write(&journal, b"journal").unwrap();
+        std::fs::write(&finished, b"keep").unwrap();
+        assert_eq!(remove_partials_with_hash(&root, &hash).unwrap(), 2);
+        assert!(!stage.exists());
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(&finished).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

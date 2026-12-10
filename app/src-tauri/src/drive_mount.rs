@@ -16,7 +16,7 @@ mod read_lifetime;
 #[cfg(target_os = "linux")]
 #[path = "drive_recovery_scheduler.rs"]
 mod recovery_scheduler;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[path = "drive_safe_mode.rs"]
 pub(crate) mod safe_mode;
 #[cfg(target_os = "linux")]
@@ -69,7 +69,7 @@ struct DriveMountInner {
     mounted: AtomicBool,
     mount_point: Mutex<Option<PathBuf>>,
     mounting: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     safe_mount_read_only: AtomicBool,
     native_recovery_running: AtomicBool,
     #[cfg(target_os = "linux")]
@@ -1411,7 +1411,7 @@ impl DriveMountState {
                 mounted: AtomicBool::new(false),
                 mount_point: Mutex::new(None),
                 mounting: AtomicBool::new(false),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 safe_mount_read_only: AtomicBool::new(false),
                 native_recovery_running: AtomicBool::new(false),
                 #[cfg(target_os = "linux")]

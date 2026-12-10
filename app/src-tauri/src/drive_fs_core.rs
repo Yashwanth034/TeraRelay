@@ -754,6 +754,126 @@ pub fn validate_windows_path_component(component: &str) -> Result<(), DriveFsErr
     Ok(())
 }
 
+fn windows_reserved_device(stem: &str) -> bool {
+    let device_stem = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        device_stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            device_stem.strip_prefix(prefix).unwrap_or_default(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    })
+}
+
+fn trim_utf16(value: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for character in value.chars() {
+        let next = used + character.encode_utf16(&mut [0; 2]).len();
+        if next > limit {
+            break;
+        }
+        used = next;
+        out.push(character);
+    }
+    out
+}
+
+fn sanitize_windows_component(original: &str) -> String {
+    let mut cleaned: String = original
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            control if control <= '\u{1f}' => '_',
+            other => other,
+        })
+        .collect();
+    while cleaned.ends_with([' ', '.']) {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "file".to_string();
+    }
+    if windows_reserved_device(&cleaned) {
+        cleaned.insert(0, '_');
+    }
+    trim_utf16(&cleaned, 180)
+}
+
+fn windows_name_with_suffix(base: &str, suffix: &str) -> String {
+    let (stem, extension) = match base.rfind('.') {
+        Some(index) if index > 0 => (&base[..index], &base[index..]),
+        _ => (base, ""),
+    };
+    let stem = trim_utf16(stem, 160);
+    format!("{stem}{suffix}{extension}")
+}
+
+/// Explorer name for one Drive item. The first usable name is kept. A later
+/// item whose name Windows cannot store, or whose name collides when case is
+/// ignored, gets a unique visible suffix instead of disappearing.
+pub fn windows_explorer_name(original: &str, used: &mut HashSet<String>, identity: &str) -> String {
+    let base = sanitize_windows_component(original);
+    let mut candidate = base.clone();
+    let mut number = 2u32;
+    while used.contains(&candidate.to_lowercase()) {
+        let suffix = if number < 100 {
+            format!(" ({number})")
+        } else {
+            let tail: String = identity
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric())
+                .take(8)
+                .collect();
+            format!(" ({tail})")
+        };
+        candidate = windows_name_with_suffix(&base, &suffix);
+        number = number.saturating_add(1);
+        if number > 100 {
+            break;
+        }
+    }
+    used.insert(candidate.to_lowercase());
+    candidate
+}
+
+/// A Drive symlink may be created only when following it cannot leave the
+/// Drive folder. `folder_depth` is how many directories sit between the Drive
+/// root and the link.
+pub fn windows_symlink_stays_in_drive(folder_depth: usize, target: &str) -> bool {
+    if target.is_empty() || target.contains('\0') || target.contains(':') {
+        return false;
+    }
+    let normalized = target.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.starts_with("//") {
+        return false;
+    }
+    let mut depth = folder_depth as i32;
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if part.contains('\0') {
+            return false;
+        } else {
+            depth += 1;
+        }
+    }
+    true
+}
+
 pub fn windows_volume_target_path(
     volume_dos_name: &str,
     target_path: &str,
@@ -1103,6 +1223,62 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn windows_explorer_names_keep_both_case_collisions_and_illegal_names() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            windows_explorer_name("Allu Arjun Filmography", &mut used, "a"),
+            "Allu Arjun Filmography"
+        );
+        assert_eq!(
+            windows_explorer_name("allu arjun filmography", &mut used, "b"),
+            "allu arjun filmography (2)"
+        );
+        assert_eq!(
+            windows_explorer_name("Movie: Part?.mkv", &mut used, "c"),
+            "Movie_ Part_.mkv"
+        );
+        assert_eq!(windows_explorer_name("CON.txt", &mut used, "d"), "_CON.txt");
+        assert_eq!(windows_explorer_name("notes.", &mut used, "e"), "notes");
+        assert!(windows_symlink_stays_in_drive(1, "../collections/Movie.mkv"));
+        assert!(!windows_symlink_stays_in_drive(0, "../outside.mkv"));
+        assert!(!windows_symlink_stays_in_drive(2, "C:/Users/Public/movie.mkv"));
+        assert!(windows_symlink_stays_in_drive(0, "collections/Movie.mkv"));
+    }
+
+    #[test]
+    fn windows_drive_directories_accept_children_before_they_are_sealed() {
+        let source = include_str!("drive_windows.rs");
+        let project = source
+            .split_once("fn project_remote_tree(")
+            .unwrap()
+            .1
+            .split_once("fn is_not_a_cloud_file_error(")
+            .unwrap()
+            .0;
+        let allow = project
+            .find("set_directory_population(&child, true)")
+            .expect("directory must be opened for children");
+        let recurse = project
+            .find("project_remote_tree(")
+            .expect("children are projected");
+        let seal = project
+            .find("set_directory_population(&child, false)")
+            .expect("directory is sealed after children");
+        assert!(allow < recurse && recurse < seal);
+        let create = source
+            .split_once("fn create_placeholder(")
+            .unwrap()
+            .1
+            .split_once("fn set_directory_population(")
+            .unwrap()
+            .0;
+        assert!(
+            !create.contains("CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION"),
+            "creating a directory must not seal it before its files exist"
+        );
+    }
 
     struct VersionFlipBackend {
         version: AtomicUsize,

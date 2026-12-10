@@ -9,13 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::CString,
     fs::{File, OpenOptions},
     io::Read,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -238,7 +233,12 @@ fn check_fresh(pool: &DbConnection, revision: i64, plans: &[Plan]) -> Result<(),
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn open_under(root: &Path, names: &[String]) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
     if names.is_empty() {
         return Err("Missing Drive path".into());
     }
@@ -275,6 +275,36 @@ fn open_under(root: &Path, names: &[String]) -> Result<File, String> {
     }
     Ok(node)
 }
+
+#[cfg(target_os = "windows")]
+fn open_under(root: &Path, names: &[String]) -> Result<File, String> {
+    if names.is_empty() {
+        return Err("Missing Drive path".into());
+    }
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("Drive mount cannot be opened: {error}"))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err("Drive mount cannot be opened".into());
+    }
+    let mut current = root.to_path_buf();
+    for (index, name) in names.iter().enumerate() {
+        if validate_drive_name(name).is_err() {
+            return Err("Unsafe Drive path component".into());
+        }
+        current.push(name);
+        let meta = std::fs::symlink_metadata(&current)
+            .map_err(|error| format!("Drive mounted read failed: {error}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("Drive path changed into unsupported entry".into());
+        }
+        let last = index + 1 == names.len();
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err("Drive path changed into unsupported entry".into());
+        }
+    }
+    File::open(current).map_err(|error| format!("Drive mounted read failed: {error}"))
+}
+
 fn hash_file(root: &Path, plan: &Plan, job: &Job) -> Result<String, String> {
     job.guard()?;
     let mut f = open_under(root, &plan.names)?;

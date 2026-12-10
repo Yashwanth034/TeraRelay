@@ -14,6 +14,7 @@ pub struct SafeMountStatus {
     pub scope: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn writable_open(flags: i32) -> bool {
     flags & libc::O_ACCMODE != libc::O_RDONLY
         || flags & (libc::O_TRUNC | libc::O_APPEND | libc::O_CREAT) != 0
@@ -29,7 +30,7 @@ pub(super) fn mutation_errno(read_only: bool) -> Result<(), i32> {
 }
 
 impl DriveMountState {
-    pub(super) fn safe_mount_read_only(&self) -> bool {
+    pub(crate) fn safe_mount_read_only(&self) -> bool {
         self.inner.safe_mount_read_only.load(Ordering::SeqCst)
     }
     pub(super) fn set_safe_mount_read_only(&self, read_only: bool) {

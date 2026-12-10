@@ -7,7 +7,6 @@ use tauri::{
 
 /// Login startup is intentionally windowless; a normal launcher or second instance
 /// brings the already-running process to the foreground.
-#[cfg(target_os = "linux")]
 pub fn background_start_requested() -> bool {
     std::env::args_os().any(|arg| arg == "--background")
 }

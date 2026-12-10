@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Zap, Cpu, X } from 'lucide-react';
-import { isWindowsPlatform } from '../utils';
 
 export type TransferEngine = 'boost' | 'tdlib';
 
@@ -48,9 +47,9 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
             supported = await invoke<boolean>('cmd_tdlib_transfer_supported').catch(() => false);
             setTdlibSupported(supported);
         }
-        // Windows keeps the chooser visible so Boost is explicit and TDLib is
-        // clearly unavailable. Phones retain their existing automatic Boost path.
-        if (!supported && !isWindowsPlatform) return 'boost' as TransferEngine;
+        // TDLib exists on Linux. Everywhere else, including Windows, start the
+        // fast MTProto transfer immediately instead of asking every time.
+        if (!supported) return 'boost' as TransferEngine;
         // A native file picker or a rapid double click must never open two
         // competing engine dialogs. Resolve any abandoned request as cancelled.
         if (pendingRef.current) {

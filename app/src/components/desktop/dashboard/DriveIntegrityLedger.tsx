@@ -62,7 +62,7 @@ export function DriveIntegrityLedger({active}:{active:boolean}){
     }catch(e){if(mounted.current)setError('Cannot confirm scan cancellation: '+String(e));}
     finally{lock.current=false;if(mounted.current)setBusy(false);}
   };
-  let linux=false;try{linux=osType()==='linux';}catch{/*Linux-only native worker*/}if(!linux)return null;
+  let supported=false;try{const os=osType();supported=os==='linux'||os==='windows';}catch{/* Desktop Drive only. */}if(!supported)return null;
   const visible=(files??[]).filter(f=>f.path.toLowerCase().includes(query.trim().toLowerCase())).slice(0,100);
   return <section className="tr-setting-row space-y-3 p-3" aria-label="Drive content integrity ledger">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -74,7 +74,7 @@ export function DriveIntegrityLedger({active}:{active:boolean}){
     </div>
     {expanded&&<div className="space-y-3 border-t border-telegram-border pt-3">
       <p className="text-xs text-telegram-subtext">
-        Linux only. Requires an active mounted and unlocked Drive, plus network access for uncached bytes.
+        Requires an active mounted and unlocked Drive, plus network access for uncached bytes.
         Baseline hashes are stored <strong>on this device only</strong> in the app database. Replacing your baseline replaces the previous set;
         it does not upload, restore, repair or delete any cloud files. A matching SHA-256 confirms consistency with the prior local scan,
         not the original author's intent or permanent cloud availability. Only completed files can be baselined.

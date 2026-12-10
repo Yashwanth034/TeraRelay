@@ -957,7 +957,7 @@ test('transfer chooser exposes Boost and clearly disables TDLib on unsupported p
   assert.ok(source.includes('disabled={tdlibSupported !== true}'), 'Unsupported TDLib choice is not disabled');
   assert.ok(source.includes('Checking availability…'), 'TDLib appears selectable before platform support is confirmed');
   assert.ok(source.includes('Not available on this platform'), 'Unsupported TDLib choice has no availability explanation');
-  assert.ok(source.includes("if (!supported && !isWindowsPlatform) return 'boost'"), 'Phones must retain automatic Boost while Windows shows the chooser');
+  assert.ok(source.includes("if (!supported) return 'boost'"), 'Windows and phones start Boost immediately when TDLib is unavailable');
   assert.ok(!source.includes('Automatic — Recommended') && !source.includes("finish('automatic')"), 'Automatic engine must not exist in V1');
 });
 

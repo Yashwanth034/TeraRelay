@@ -22,7 +22,7 @@ interface ExternalVideoPlayerDialogProps {
 }
 
 export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalVideoPlayerDialogProps) {
-    const { isLinux } = usePlatform();
+    const { isDesktop } = usePlatform();
     const [players, setPlayers] = useState<ExternalVideoPlayer[]>([]);
     const [playersLoading, setPlayersLoading] = useState(true);
     const [showOpenWith, setShowOpenWith] = useState(false);
@@ -210,7 +210,7 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                                     {openingId === player.id && <Loader2 className="h-4 w-4 animate-spin text-telegram-subtext" />}
                                 </button>
                             ))}
-                            {isLinux && (
+                            {isDesktop && (
                                 <button
                                     type="button"
                                     className="tr-modal-option flex w-full items-center gap-3 px-3 py-3 text-left transition-colors disabled:pointer-events-none disabled:opacity-60"

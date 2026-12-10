@@ -64,11 +64,88 @@ fn update_entry(path: &Path, enabled: bool) -> Result<bool, String> {
     }
 }
 
+const WINDOWS_AUTOSTART_MARKER: &str = "rem TeraRelay-Managed-Autostart";
+
+pub fn windows_autostart_script(executable: &std::path::Path) -> Result<String, String> {
+    let exe = executable
+        .to_str()
+        .filter(|value| !value.is_empty() && !value.contains('"') && !value.contains('\n'))
+        .ok_or("The TeraRelay program path cannot be used in a Windows startup command")?;
+    Ok(format!(
+        "@echo off\r\n{WINDOWS_AUTOSTART_MARKER}\r\nstart \"\" \"{exe}\" --background\r\n"
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_autostart_matches(contents: &str, executable: &std::path::Path) -> bool {
+    windows_autostart_script(executable)
+        .ok()
+        .is_some_and(|expected| contents == expected)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_startup_file() -> Result<std::path::PathBuf, String> {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or("Cannot find the Windows roaming profile")?;
+    Ok(appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+        .join("TeraRelay Drive.cmd"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_entry_status(path: &std::path::Path, executable: &std::path::Path) -> Result<bool, String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) if windows_autostart_matches(&contents, executable) => Ok(true),
+        Ok(_) => Err("An existing TeraRelay startup command differs from the one managed by this app. It was left untouched.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Cannot read TeraRelay startup preference: {error}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn update_windows_entry(enabled: bool) -> Result<bool, String> {
+    let path = windows_startup_file()?;
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Cannot find the TeraRelay program: {error}"))?;
+    if enabled {
+        if windows_entry_status(&path, &executable)? {
+            return Ok(true);
+        }
+        let parent = path.parent().ok_or("Invalid Windows startup path")?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Cannot create the Windows startup folder: {error}"))?;
+        let script = windows_autostart_script(&executable)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("Cannot create TeraRelay startup command: {error}"))?;
+        use std::io::Write;
+        if let Err(error) = file.write_all(script.as_bytes()).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Cannot save TeraRelay startup command: {error}"));
+        }
+        Ok(true)
+    } else if windows_entry_status(&path, &executable)? {
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("Cannot disable TeraRelay startup: {error}"))?;
+        Ok(false)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Initialize the native Telegram runner when started from the login manager.
 /// A hidden WebView may have its timers throttled, so Drive must not depend on
 /// React executing to reconnect its existing session. This never logs in with
 /// new credentials or creates/replaces the saved session.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn start_background_telegram_session(app: &tauri::AppHandle) {
     use tauri::Manager;
     use tauri_plugin_store::StoreExt;
@@ -147,9 +224,15 @@ pub fn cmd_desktop_autostart_status() -> Result<bool, String> {
     {
         entry_status(&entry_path()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        Err("Login startup preference is currently supported on Linux only".into())
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("Cannot find the TeraRelay program: {error}"))?;
+        windows_entry_status(&windows_startup_file()?, &executable)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err("Login startup preference is currently supported on desktop only".into())
     }
 }
 
@@ -159,10 +242,14 @@ pub fn cmd_desktop_autostart_set(enabled: bool) -> Result<bool, String> {
     {
         update_entry(&entry_path()?, enabled)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        update_windows_entry(enabled)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = enabled;
-        Err("Login startup preference is currently supported on Linux only".into())
+        Err("Login startup preference is currently supported on desktop only".into())
     }
 }
 
@@ -196,5 +283,24 @@ mod tests {
             "[Desktop Entry]\nHidden=true\n"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod windows_startup_tests {
+    use super::windows_autostart_script;
+    use std::path::Path;
+
+    #[test]
+    fn windows_sign_in_command_starts_the_drive_hidden_and_rejects_quotes() {
+        let script = windows_autostart_script(Path::new(
+            r"C:\Users\yash\AppData\Local\TeraRelay\terarelay.exe",
+        ))
+        .unwrap();
+        assert!(script.contains("rem TeraRelay-Managed-Autostart"));
+        assert!(script.contains(
+            "start \"\" \"C:\\Users\\yash\\AppData\\Local\\TeraRelay\\terarelay.exe\" --background"
+        ));
+        assert!(windows_autostart_script(Path::new(r#"C:\bad"path\terarelay.exe"#)).is_err());
     }
 }

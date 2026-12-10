@@ -466,6 +466,54 @@ fn detect_open_with_video_apps() -> Vec<OpenWithVideoApp> {
     apps
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub fn windows_extra_video_players(
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> Vec<OpenWithVideoApp> {
+    const PLAYERS: &[(&str, &str, &str)] = &[
+        ("potplayer", "PotPlayer", r"DAUM\PotPlayer\PotPlayerMini64.exe"),
+        ("mpc-hc", "MPC-HC", r"MPC-HC\mpc-hc64.exe"),
+        ("mpc-be", "MPC-BE", r"MPC-BE x64\mpc-be64.exe"),
+        ("smplayer", "SMPlayer", r"SMPlayer\smplayer.exe"),
+    ];
+    let mut apps = Vec::new();
+    for (id, name, relative) in PLAYERS {
+        for root in [program_files, program_files_x86].into_iter().flatten() {
+            let path = relative
+                .split(['\\', '/'])
+                .fold(root.to_path_buf(), |path, part| path.join(part));
+            if path.is_file() {
+                apps.push(OpenWithVideoApp {
+                    id: format!("{id}|{}", path.display()),
+                    name: (*name).to_string(),
+                });
+                break;
+            }
+        }
+    }
+    apps
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_open_with_video_apps() -> Vec<OpenWithVideoApp> {
+    windows_extra_video_players(
+        std::env::var_os("ProgramFiles").as_deref().map(Path::new),
+        std::env::var_os("ProgramFiles(x86)")
+            .as_deref()
+            .map(Path::new),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn windows_open_with_executable(app_id: &str) -> Option<PathBuf> {
+    detect_windows_open_with_video_apps()
+        .into_iter()
+        .find(|app| app.id == app_id)
+        .and_then(|app| app.id.split_once('|').map(|(_, path)| PathBuf::from(path)))
+        .filter(|path| path.is_file())
+}
+
 #[tauri::command]
 pub fn cmd_list_open_with_video_apps() -> Vec<OpenWithVideoApp> {
     #[cfg(target_os = "linux")]
@@ -473,7 +521,12 @@ pub fn cmd_list_open_with_video_apps() -> Vec<OpenWithVideoApp> {
         detect_open_with_video_apps()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_open_with_video_apps()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Vec::new()
 }
 
@@ -517,7 +570,32 @@ pub fn cmd_open_video_with_app(
             .map_err(|error| format!("Could not open video in {}: {error}", app.name))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        if message_id <= 0 {
+            return Err("Invalid video message ID.".to_string());
+        }
+        validate_external_folder_id(folder_id)?;
+        let executable = windows_open_with_executable(&app_id)
+            .ok_or_else(|| "That video player is no longer available.".to_string())?;
+        let url = with_playback_cache_metadata(
+            build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id),
+            folder_id,
+            message_id,
+            file_size,
+            logical_file_id.as_deref(),
+        );
+        Command::new(executable)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not open video in the selected player: {error}"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (
             app_id,
@@ -527,7 +605,7 @@ pub fn cmd_open_video_with_app(
             logical_file_id,
             stream,
         );
-        Err("Choosing another video player is currently supported on Linux desktop.".to_string())
+        Err("Choosing another video player is currently supported on desktop.".to_string())
     }
 }
 
@@ -603,6 +681,23 @@ mod tests {
             validate_external_folder_id(Some(0)),
             Err("Invalid channel ID.".to_string())
         );
+    }
+
+    #[test]
+    fn windows_open_with_lists_an_installed_player_other_than_vlc_or_mpv() {
+        let root = std::env::temp_dir().join(format!(
+            "terarelay-open-with-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let player = root.join("DAUM").join("PotPlayer").join("PotPlayerMini64.exe");
+        std::fs::create_dir_all(player.parent().unwrap()).unwrap();
+        std::fs::write(&player, b"player").unwrap();
+        let apps = windows_extra_video_players(Some(&root), None);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "PotPlayer");
+        assert!(apps[0].id.starts_with("potplayer|"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -135,6 +135,17 @@ mod range_tests {
         assert!(stream_builder.contains("invalidate_stream_media_on_error"));
         assert!(stream_builder.contains("invalidate_stream_media(media_key)"));
 
+        let handler = source
+            .rsplit_once("async fn stream_media_inner(")
+            .unwrap()
+            .1;
+        let refresh = handler
+            .find("refresh_aliases")
+            .expect("Windows playback loads saved shared-channel aliases");
+        let resolve = handler.find("resolve_peer(").expect("peer resolution");
+        assert!(refresh < resolve);
+        assert!(handler.contains("#[cfg(target_os = \"windows\")]"));
+
         let drive = include_str!("drive_mount.rs");
         let legacy_reader = drive
             .rsplit_once("fn fetch_stream_range(")
@@ -1800,6 +1811,26 @@ async fn stream_media_inner(
             "Stream request: Client acquired, resolving peer for msg {}...",
             message_id
         );
+        // Drive files in a reused channel use its negative view id. Windows
+        // asks for those bytes as soon as the folder appears, before the
+        // folder scan has loaded aliases, so the read fails and the file never
+        // opens outside the app. Load the saved aliases first. Linux already
+        // resolves these peers through its own mount path.
+        #[cfg(target_os = "windows")]
+        if folder_id.is_some_and(|id| id < 0) {
+            match db.get_ref().lock() {
+                Ok(conn) => {
+                    if let Err(error) = crate::commands::shared_channels::refresh_aliases(&conn) {
+                        log::warn!(
+                            "Could not refresh shared-channel aliases before Windows playback: {error}"
+                        );
+                    }
+                }
+                Err(_) => {
+                    log::warn!("Could not lock the database to refresh shared-channel aliases")
+                }
+            }
+        }
         match resolve_peer(&client, folder_id, &data.peer_cache).await {
             Ok(peer) => {
                 log::debug!(

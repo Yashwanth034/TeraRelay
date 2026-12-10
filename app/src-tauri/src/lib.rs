@@ -626,40 +626,8 @@ pub fn run() {
             // it from the native application lifecycle so Nemo/other programs
             // can see TeraRelay Drive even while the WebView is reloading. The
             // existing local metadata remains useful while Telegram reconnects.
-            // Windows projection talks to Cloud Files for every folder and file.
-            // Doing that on this thread keeps the window white and stops VLC
-            // from hydrating a Drive file. Linux and macOS stay on this thread.
-            #[cfg(target_os = "windows")]
-            {
-                let app_handle = app.handle().clone();
-                if let Err(error) = std::thread::Builder::new()
-                    .name("terarelay-windows-drive".to_string())
-                    .spawn(move || {
-                        let state = app_handle.state::<drive_mount::DriveMountState>();
-                        let db_pool = app_handle.state::<db::DbConnection>();
-                        let telegram_state = app_handle.state::<commands::TelegramState>();
-                        match drive_mount::cmd_drive_mount(
-                            app_handle.clone(),
-                            state,
-                            db_pool,
-                            telegram_state,
-                        ) {
-                            Ok(status) => {
-                                log::info!(
-                                    "TeraRelay Drive mounted at {:?}",
-                                    status.mount_point.as_deref().unwrap_or("<unknown>")
-                                );
-                            }
-                            Err(error) => {
-                                log::error!("TeraRelay Drive mount failed: {}", error);
-                            }
-                        }
-                    })
-                {
-                    log::error!("Could not start the Windows Drive: {error}");
-                }
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            // The Windows command returns immediately and mounts on its own thread.
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             {
                 match drive_mount::cmd_drive_mount(
                     app.handle().clone(),

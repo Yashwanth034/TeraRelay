@@ -666,7 +666,7 @@ impl DriveMountInner {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Clone)]
 pub struct DriveMountState {
     inner: Arc<DriveMountInner>,
     stream_port: u16,
@@ -13166,26 +13166,6 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsMountAttemptGuard<'a>(&'a AtomicBool);
-
-#[cfg(target_os = "windows")]
-impl<'a> WindowsMountAttemptGuard<'a> {
-    fn acquire(mounting: &'a AtomicBool) -> Option<Self> {
-        if mounting.swap(true, Ordering::SeqCst) {
-            return None;
-        }
-        Some(Self(mounting))
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for WindowsMountAttemptGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-#[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_mount(
     app_handle: AppHandle,
@@ -13193,16 +13173,37 @@ pub fn cmd_drive_mount(
     db_pool: State<'_, DbConnection>,
     telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveMountStatus, String> {
-    let Some(_attempt) = WindowsMountAttemptGuard::acquire(&state.inner.mounting) else {
+    if state.inner.mounting.swap(true, Ordering::SeqCst) {
         return Ok(state.status());
-    };
-    let root = crate::drive_windows::connect(
-        &app_handle,
-        state.inner(),
-        db_pool.inner(),
-        telegram_state.inner(),
-    )?;
-    state.mark_provider_connected(Some(root));
+    }
+    // Cloud Files projection of the whole library takes long enough to make
+    // the window white and "Not Responding" when it runs on the UI thread.
+    // VLC then cannot hydrate a file opened from the Drive. Finish on a
+    // background thread and return the in-progress status immediately.
+    let mount_state = state.inner().clone();
+    let db_pool = db_pool.inner().clone();
+    let telegram_state = telegram_state.inner().clone();
+    let app_handle = app_handle.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("terarelay-windows-drive".to_string())
+        .spawn(move || {
+            match crate::drive_windows::connect(
+                &app_handle,
+                &mount_state,
+                &db_pool,
+                &telegram_state,
+            ) {
+                Ok(root) => mount_state.mark_provider_connected(Some(root)),
+                Err(error) => {
+                    log::error!("TeraRelay Drive mount failed: {}", error);
+                    mount_state.inner.mounting.store(false, Ordering::SeqCst);
+                }
+            }
+        })
+    {
+        state.inner.mounting.store(false, Ordering::SeqCst);
+        return Err(format!("Could not start the Windows Drive: {error}"));
+    }
     Ok(state.status())
 }
 

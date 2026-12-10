@@ -666,7 +666,7 @@ impl DriveMountInner {
     }
 }
 
-#[derive(Clone, Clone)]
+#[derive(Clone)]
 pub struct DriveMountState {
     inner: Arc<DriveMountInner>,
     stream_port: u16,

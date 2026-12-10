@@ -379,75 +379,89 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
         Ok(metadata) => {
             let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
             if !reparse {
-                // An ordinary local file/folder belongs to the user. Never merge
-                // remote content into it or replace it with a cloud placeholder.
-                log::warn!(
-                    "Skipping Windows Drive projection because a local item already occupies the path: {}",
-                    destination.display()
-                );
-                return Ok(false);
-            }
-            match is_cloud_placeholder(&destination) {
-                Ok(true) => {}
-                Ok(false) => {
+                let empty_directory = metadata.is_dir()
+                    && std::fs::read_dir(&destination)
+                        .map(|entries| entries.filter_map(Result::ok).next().is_none())
+                        .unwrap_or(false);
+                if empty_directory
+                    && item.kind == DriveNodeKind::Directory
+                    && std::fs::remove_dir(&destination).is_ok()
+                {
+                    // A failed mount can leave a plain directory where the
+                    // placeholder should be. An empty one is not user data.
+                } else {
+                    // An ordinary local file/folder belongs to the user. Never merge
+                    // remote content into it or replace it with a cloud placeholder.
                     log::warn!(
+                        "Skipping Windows Drive projection because a local item already occupies the path: {}",
+                        destination.display()
+                    );
+                    return Ok(false);
+                }
+            }
+            if destination.exists() {
+                match is_cloud_placeholder(&destination) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::warn!(
                         "Skipping Windows Drive projection because a foreign reparse point occupies the path: {}",
                         destination.display()
                     );
-                    return Ok(false);
-                }
-                Err(error) => {
-                    log::warn!(
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        log::warn!(
                         "Skipping Windows Drive projection because the existing reparse point cannot be safely inspected ({}): {error}",
                         destination.display()
                     );
-                    return Ok(false);
+                        return Ok(false);
+                    }
                 }
-            }
 
-            let state = match placeholder_state(&destination) {
-                Ok(Some(state)) => state,
-                Ok(None) => return Ok(false),
-                Err(error) => {
-                    log::warn!(
+                let state = match placeholder_state(&destination) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        log::warn!(
                         "Skipping Windows Drive projection because existing placeholder metadata is unavailable ({}): {error}",
                         destination.display()
                     );
-                    return Ok(false);
-                }
-            };
-            if state.identity != item.id || state.locally_dirty {
-                log::warn!(
+                        return Ok(false);
+                    }
+                };
+                if state.identity != item.id || state.locally_dirty {
+                    log::warn!(
                     "Skipping Windows Drive projection because an existing placeholder has a different identity or local edits: {}",
                     destination.display()
                 );
-                return Ok(false);
-            }
+                    return Ok(false);
+                }
 
-            match item.kind {
-                DriveNodeKind::File => {
-                    if !metadata.is_file() {
-                        log::warn!(
+                match item.kind {
+                    DriveNodeKind::File => {
+                        if !metadata.is_file() {
+                            log::warn!(
                             "Skipping Windows Drive file projection because the existing placeholder is not a file: {}",
                             destination.display()
                         );
-                        return Ok(false);
+                            return Ok(false);
+                        }
+                        // Same identity and clean state: only now may the remote
+                        // metadata refresh/dehydration path run under an exclusive oplock.
+                        refresh_remote_file_placeholder(&destination, item)?;
                     }
-                    // Same identity and clean state: only now may the remote
-                    // metadata refresh/dehydration path run under an exclusive oplock.
-                    refresh_remote_file_placeholder(&destination, item)?;
-                }
-                DriveNodeKind::Directory => {
-                    if !metadata.is_dir() {
-                        log::warn!(
+                    DriveNodeKind::Directory => {
+                        if !metadata.is_dir() {
+                            log::warn!(
                             "Skipping Windows Drive directory projection because the existing placeholder is not a directory: {}",
                             destination.display()
                         );
-                        return Ok(false);
+                            return Ok(false);
+                        }
                     }
                 }
+                return Ok(true);
             }
-            return Ok(true);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -460,16 +474,22 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
 
     let name = wide(&item.name);
     let identity = encode_provider_identity(&item.id).map_err(|e| e.to_string())?;
+    // This Windows build rejects a directory placeholder unless on-demand
+    // population is disabled (ERROR_CLOUD_FILE_INVALID_REQUEST, 0x8007017C).
+    // MARK_IN_SYNC alone and flags-none both fail. Disabling population does
+    // not block CfCreatePlaceholders from adding children afterwards.
+    let flags = if item.kind == DriveNodeKind::Directory {
+        CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
+            | CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+    } else {
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+    };
     let mut info = CF_PLACEHOLDER_CREATE_INFO {
         RelativeFileName: PCWSTR(name.as_ptr()),
         FsMetadata: metadata_to_fs(item),
         FileIdentity: identity.as_ptr().cast(),
         FileIdentityLength: identity.len() as u32,
-        // A directory marked fully populated at creation rejects every child
-        // created afterwards. Explorer then shows an empty folder even though
-        // the files are still in the Drive. Children are added first, and the
-        // directory is sealed only after that walk finishes.
-        Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+        Flags: flags,
         ..Default::default()
     };
     let parent_wide = wide_path(parent);
@@ -617,14 +637,16 @@ fn project_remote_tree(
                 continue;
             }
             let child = parent_path.join(&item.name);
-            // Open the directory for new children before creating them. An
-            // earlier mount may already have sealed it while it was empty.
-            set_directory_population(&child, true)?;
-            let projected =
-                project_remote_tree(core, db_pool, &item.id, &child, depth + 1, projected_items);
-            let sealed = set_directory_population(&child, false);
-            projected?;
-            sealed?;
+            // Children are created inside the directory Cloud Files already
+            // accepted. Enabling on-demand population returns 0x8007017C and
+            // aborts the mount before the rest of the library is projected.
+            project_remote_tree(core, db_pool, &item.id, &child, depth + 1, projected_items)?;
+            if let Err(error) = set_directory_population(&child, false) {
+                log::warn!(
+                    "Windows Drive directory could not be marked fully populated after its children were created ({}): {error}",
+                    child.display()
+                );
+            }
         }
     }
     project_directory_symlinks(db_pool, parent_id, parent_path, depth, &mut used_names)
@@ -1446,8 +1468,13 @@ pub(crate) fn reconcile_local_tree(
     let baseline = load_projection_ledger(db_pool)?;
     let remote_before = collect_remote_projection(core)?;
     let local_before = collect_local_projection(root)?;
-    let actions =
+    let mut actions =
         plan_offline_projection_recovery(baseline.as_deref(), &remote_before, &local_before);
+    if local_before.is_empty() {
+        // An empty sync root means the placeholders were never created, or a
+        // failed mount cleaned them. It is not the user deleting the library.
+        actions.retain(|action| !matches!(action, DriveOfflineProjectionAction::Delete { .. }));
+    }
     // Detect every ambiguous divergence before mutating Drive metadata. Ordinary
     // local folders are then created first so a safely proven moved placeholder
     // can target a folder that the user created while TeraRelay was closed.
@@ -1464,17 +1491,9 @@ pub(crate) fn reconcile_local_tree(
     apply_offline_projection_actions(core, root, baseline.as_deref().unwrap_or(&[]), &actions)?;
     walk_local(core, mount_state, root, root, 0)?;
     // Before CfConnectSyncRoot there are no provider callbacks to suppress.
+    // Placeholders are created after the provider connects.
     prune_stale_placeholders(core, root, root, 0, None)?;
-    let mut projected_items = 0;
-    project_remote_tree(
-        core,
-        db_pool,
-        &DriveNodeId::Root,
-        root,
-        0,
-        &mut projected_items,
-    )?;
-    save_projection_ledger(db_pool, &collect_remote_projection(core)?)
+    Ok(())
 }
 
 fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), String> {
@@ -2076,13 +2095,14 @@ pub(crate) fn connect(
     }
     .map_err(|e| format!("Could not connect TeraRelay Windows Cloud Files provider: {e}"))?;
 
-    let (watcher, running, worker) = match start_watcher(core, mount_state.clone(), root.clone()) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = unsafe { CfDisconnectSyncRoot(connection_key) };
-            return Err(error);
-        }
-    };
+    let (watcher, running, worker) =
+        match start_watcher(core.clone(), mount_state.clone(), root.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = unsafe { CfDisconnectSyncRoot(connection_key) };
+                return Err(error);
+            }
+        };
     *slot = Some(WindowsDriveProvider {
         connection_key,
         _callback_context: context,
@@ -2091,6 +2111,23 @@ pub(crate) fn connect(
         watcher_thread: Some(worker),
         root: root.clone(),
     });
+    drop(slot);
+    let mut projected_items = 0;
+    if let Err(error) = project_remote_tree(
+        &core,
+        db_pool,
+        &DriveNodeId::Root,
+        &root,
+        0,
+        &mut projected_items,
+    ) {
+        disconnect();
+        return Err(error);
+    }
+    if let Err(error) = save_projection_ledger(db_pool, &collect_remote_projection(&core)?) {
+        disconnect();
+        return Err(error);
+    }
     Ok(root)
 }
 

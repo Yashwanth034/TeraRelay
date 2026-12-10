@@ -1263,16 +1263,21 @@ mod tests {
             .split_once("fn is_not_a_cloud_file_error(")
             .unwrap()
             .0;
-        let allow = project
-            .find("set_directory_population(&child, true)")
-            .expect("directory must be opened for children");
         let recurse = project
             .find("project_remote_tree(")
             .expect("children are projected");
         let seal = project
             .find("set_directory_population(&child, false)")
             .expect("directory is sealed after children");
-        assert!(allow < recurse && recurse < seal);
+        assert!(recurse < seal);
+        assert!(
+            !project.contains("set_directory_population(&child, true)"),
+            "enabling population returns 0x8007017C and aborts the mount"
+        );
+        let create_call = project
+            .find("create_placeholder(parent_path, &item)")
+            .expect("directory is created");
+        assert!(create_call < recurse);
         let create = source
             .split_once("fn create_placeholder(")
             .unwrap()
@@ -1281,8 +1286,34 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            !create.contains("CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION"),
-            "creating a directory must not seal it before its files exist"
+            create.contains("DriveNodeKind::Directory"),
+            "directories need different Cloud Files create flags than files"
+        );
+        assert!(
+            create.contains("CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION"),
+            "Windows rejects a directory placeholder unless population is disabled"
+        );
+        assert!(
+            create.contains("CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC"),
+            "directory placeholders are still created in sync"
+        );
+        let connect = source
+            .split_once("pub(crate) fn connect(")
+            .unwrap()
+            .1
+            .split_once("pub(crate) fn refresh(")
+            .unwrap()
+            .0;
+        let connected = connect
+            .find("CfConnectSyncRoot")
+            .expect("provider connects");
+        let projected = connect
+            .find("project_remote_tree(")
+            .expect("tree is projected after connect");
+        assert!(connected < projected);
+        assert!(
+            source.contains("local_before.is_empty()"),
+            "an empty Drive folder must not be treated as deletion of the library"
         );
     }
 

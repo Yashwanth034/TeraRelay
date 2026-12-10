@@ -854,6 +854,7 @@ pub fn run() {
             commands::cmd_discover_shared_channels_from_storage,
             commands::cmd_drive_get_snapshot,
             commands::cmd_drive_get_channel_file_paths,
+            commands::cmd_drive_repair_imported_channel_folders,
             commands::cmd_drive_ensure_imported_layout,
             commands::cmd_drive_delete_empty_channel_folder_tree,
             commands::cmd_drive_prepare_folder_upload,

@@ -127,11 +127,12 @@ pub fn plan_offline_projection_recovery(
                 actions.push(DriveOfflineProjectionAction::Conflict {
                     id: previous.id.clone(),
                 });
-            } else {
-                actions.push(DriveOfflineProjectionAction::Delete {
-                    id: previous.id.clone(),
-                });
             }
+            // A missing local placeholder is not proof of a user deletion.
+            // Cloud Files may omit placeholders while a provider is disconnected,
+            // while hydration/projection is incomplete, or after a failed mount.
+            // Deletions must come from an explicit provider operation, never from
+            // absence during an offline namespace scan.
             continue;
         };
 
@@ -1711,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_projection_recovery_applies_only_provable_local_rename_or_delete() {
+    fn offline_projection_recovery_never_infers_deletes_from_missing_placeholders() {
         let file = DriveNodeId::File("file-a".to_string());
         let folder = DriveNodeId::Directory("dir-a".to_string());
         let baseline = vec![
@@ -1741,14 +1742,15 @@ mod tests {
 
         assert_eq!(
             plan_offline_projection_recovery(Some(&baseline), &remote, &local),
-            vec![
-                DriveOfflineProjectionAction::Rename {
-                    id: file,
-                    path: vec!["Renamed.txt".to_string()],
-                },
-                DriveOfflineProjectionAction::Delete { id: folder },
-            ]
+            vec![DriveOfflineProjectionAction::Rename {
+                id: file,
+                path: vec!["Renamed.txt".to_string()],
+            }]
         );
+
+        // If projection failed completely, every baseline item is absent
+        // locally. That state must never be interpreted as mass deletion.
+        assert!(plan_offline_projection_recovery(Some(&baseline), &remote, &[]).is_empty());
     }
 
     #[test]

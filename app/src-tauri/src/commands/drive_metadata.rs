@@ -2917,9 +2917,293 @@ pub fn cmd_drive_get_channel_file_paths(
     drive_channel_file_paths(&conn, &logical_id)
 }
 
+/// Recover imported channel folders hidden by an accidental mass-delete
+/// tombstone while their logical files still point at the original directories.
+/// This repairs only directory visibility; file IDs and directory assignments
+/// are never rewritten.
+fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Result<u32, String> {
+    init_drive_schema(conn)?;
+    conn.execute("SAVEPOINT repair_imported_channel_folder_tombstones")
+        .map_err(|error| error.to_string())?;
+
+    let result = (|| {
+        #[derive(Clone)]
+        struct FolderRow {
+            id: String,
+            parent_id: Option<String>,
+            name: String,
+            trashed_at: Option<i64>,
+            depth: usize,
+        }
+
+        let mut channels = conn
+            .prepare(
+                "SELECT logical_id
+                 FROM logical_channels
+                 WHERE role NOT IN ('drive_storage', 'shared_deleted')
+                 ORDER BY logical_id ASC",
+            )
+            .map_err(|error: sqlite::Error| error.to_string())?;
+        let mut logical_channel_ids = Vec::new();
+        while let sqlite::State::Row = channels.next().map_err(|error| error.to_string())? {
+            logical_channel_ids.push(
+                channels
+                    .read::<String, _>("logical_id")
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        drop(channels);
+
+        let mut restored_total = 0u32;
+        let now = now_ms();
+
+        for logical_channel_id in logical_channel_ids {
+            let root_id = imported_directory_id(&logical_channel_id);
+            let mut folders = conn
+                .prepare(
+                    "WITH RECURSIVE tree(id, parent_id, name, trashed_at, depth, seen) AS (
+                        SELECT id, parent_id, name, trashed_at, 0, '|' || id || '|'
+                        FROM drive_directories
+                        WHERE id = ?1
+                          AND parent_id IS NULL
+                          AND backing_logical_channel_id = ?2
+                        UNION ALL
+                        SELECT child.id, child.parent_id, child.name, child.trashed_at,
+                               tree.depth + 1, tree.seen || child.id || '|'
+                        FROM drive_directories child
+                        JOIN tree ON child.parent_id = tree.id
+                        WHERE tree.depth < 64
+                          AND instr(tree.seen, '|' || child.id || '|') = 0
+                    )
+                    SELECT id, parent_id, name, trashed_at, depth
+                    FROM tree
+                    ORDER BY depth ASC, id ASC",
+                )
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            folders
+                .bind((1, root_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            folders
+                .bind((2, logical_channel_id.as_str()))
+                .map_err(|error| error.to_string())?;
+
+            let mut folder_rows = Vec::<FolderRow>::new();
+            while let sqlite::State::Row = folders.next().map_err(|error| error.to_string())? {
+                folder_rows.push(FolderRow {
+                    id: folders
+                        .read::<String, _>("id")
+                        .map_err(|error| error.to_string())?,
+                    parent_id: drive_nullable_text(&folders, "parent_id")?,
+                    name: folders
+                        .read::<String, _>("name")
+                        .map_err(|error| error.to_string())?,
+                    trashed_at: drive_nullable_integer(&folders, "trashed_at")?,
+                    depth: folders
+                        .read::<i64, _>("depth")
+                        .map_err(|error| error.to_string())?
+                        .try_into()
+                        .map_err(|_| "Invalid imported folder depth".to_string())?,
+                });
+            }
+            drop(folders);
+
+            if folder_rows.is_empty() {
+                continue;
+            }
+
+            let folder_ids: HashSet<String> =
+                folder_rows.iter().map(|folder| folder.id.clone()).collect();
+            let folder_by_id: HashMap<String, FolderRow> = folder_rows
+                .iter()
+                .cloned()
+                .map(|folder| (folder.id.clone(), folder))
+                .collect();
+
+            let mut active_file_directories = HashSet::<String>::new();
+            let mut active_file_count = 0u64;
+            let mut file_directories = conn
+                .prepare(
+                    "SELECT e.directory_id, COUNT(*) AS file_count
+                     FROM drive_file_entries e
+                     JOIN logical_files f ON f.file_id = e.file_id
+                     WHERE f.logical_channel_id = ?1
+                       AND f.status = 'complete'
+                       AND e.trashed_at IS NULL
+                       AND e.directory_id IS NOT NULL
+                     GROUP BY e.directory_id",
+                )
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            file_directories
+                .bind((1, logical_channel_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            while let sqlite::State::Row =
+                file_directories.next().map_err(|error| error.to_string())?
+            {
+                let directory_id = file_directories
+                    .read::<String, _>("directory_id")
+                    .map_err(|error| error.to_string())?;
+                let count = drive_nonnegative_integer(&file_directories, "file_count")?;
+                if folder_ids.contains(&directory_id) {
+                    active_file_count = active_file_count.saturating_add(count);
+                    active_file_directories.insert(directory_id);
+                }
+            }
+            drop(file_directories);
+
+            let descendant_count = folder_rows.len().saturating_sub(1);
+            let trashed_descendant_count = folder_rows
+                .iter()
+                .filter(|folder| folder.depth > 0 && folder.trashed_at.is_some())
+                .count();
+
+            // If every folder below this channel root was tombstoned but live
+            // Telegram files still reference those exact folder IDs, the tree
+            // was deleted by a projection failure, not by a valid empty-folder
+            // delete. Restore the complete tree, including empty sibling folders.
+            let restore_entire_tree = descendant_count > 0
+                && trashed_descendant_count == descendant_count
+                && active_file_count > 0;
+
+            let mut restore_ids = HashSet::<String>::new();
+
+            let mut add_trashed_ancestors = |start_id: &str| {
+                let mut current = Some(start_id.to_string());
+                while let Some(id) = current {
+                    let Some(folder) = folder_by_id.get(&id) else {
+                        break;
+                    };
+                    if folder.trashed_at.is_some() {
+                        restore_ids.insert(id.clone());
+                    }
+                    current = folder.parent_id.clone();
+                }
+            };
+
+            if restore_entire_tree {
+                restore_ids.extend(
+                    folder_rows
+                        .iter()
+                        .filter(|folder| folder.trashed_at.is_some())
+                        .map(|folder| folder.id.clone()),
+                );
+            } else {
+                for directory_id in &active_file_directories {
+                    add_trashed_ancestors(directory_id);
+                }
+                // A live child directory under a trashed parent is also
+                // inconsistent, even when that subtree currently has no files.
+                for folder in folder_rows
+                    .iter()
+                    .filter(|folder| folder.trashed_at.is_none())
+                {
+                    if let Some(parent_id) = folder.parent_id.as_deref() {
+                        add_trashed_ancestors(parent_id);
+                    }
+                }
+                // No live file placement means there is no structural
+                // evidence that this Trash state is accidental. Preserve it.
+            }
+
+            if restore_ids.is_empty() {
+                continue;
+            }
+
+            let mut ordered: Vec<FolderRow> = restore_ids
+                .iter()
+                .filter_map(|id| folder_by_id.get(id).cloned())
+                .collect();
+            ordered.sort_by(|left, right| {
+                left.depth
+                    .cmp(&right.depth)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+
+            for folder in ordered {
+                if let Some(parent_id) = folder.parent_id.as_deref() {
+                    if let Some(parent) = folder_by_id.get(parent_id) {
+                        if parent.trashed_at.is_some() && !restore_ids.contains(parent_id) {
+                            return Err(format!(
+                                "Cannot restore imported folder {} while its parent remains in Trash",
+                                folder.id
+                            ));
+                        }
+                    } else {
+                        let mut parent_check = conn
+                            .prepare(
+                                "SELECT 1 FROM drive_directories
+                                 WHERE id = ?1 AND trashed_at IS NULL
+                                 LIMIT 1",
+                            )
+                            .map_err(|error: sqlite::Error| error.to_string())?;
+                        parent_check
+                            .bind((1, parent_id))
+                            .map_err(|error| error.to_string())?;
+                        if parent_check.next().map_err(|error| error.to_string())?
+                            != sqlite::State::Row
+                        {
+                            return Err(format!(
+                                "Cannot restore imported folder {} because its parent is missing or trashed",
+                                folder.id
+                            ));
+                        }
+                    }
+                }
+
+                ensure_name_available(
+                    conn,
+                    folder.parent_id.as_deref(),
+                    &folder.name,
+                    Some(&folder.id),
+                    None,
+                    None,
+                )?;
+
+                let mut update = conn
+                    .prepare(
+                        "UPDATE drive_directories
+                         SET trashed_at = NULL, updated_at = ?1
+                         WHERE id = ?2 AND trashed_at IS NOT NULL",
+                    )
+                    .map_err(|error: sqlite::Error| error.to_string())?;
+                update.bind((1, now)).map_err(|error| error.to_string())?;
+                update
+                    .bind((2, folder.id.as_str()))
+                    .map_err(|error| error.to_string())?;
+                update.next().map_err(|error| error.to_string())?;
+                restored_total = restored_total.saturating_add(1);
+            }
+        }
+
+        if restored_total > 0 {
+            mark_drive_dirty(conn)?;
+        }
+        Ok(restored_total)
+    })();
+
+    crate::drive_posix::finish_savepoint(conn, "repair_imported_channel_folder_tombstones", result)
+}
+
+#[tauri::command]
+pub fn cmd_drive_repair_imported_channel_folders(
+    app_handle: AppHandle,
+    db_pool: State<'_, DbConnection>,
+) -> Result<u32, String> {
+    let restored = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        repair_imported_channel_folder_tombstones(&conn)?
+    };
+    if restored > 0 {
+        log::warn!(
+            "Restored {restored} imported channel folder record(s) whose tombstones hid live file placements"
+        );
+        notify_native_drive_metadata_changed(&app_handle, None, None);
+    }
+    Ok(restored)
+}
+
 /// Initialize fallback channel entries after remote metadata reconciliation.
-/// Windows no longer has an Explorer mount to trigger this importer, so the
-/// desktop continuity flow calls it once the remote manifest has been applied.
+/// Windows has no Explorer mount to trigger this importer, so the desktop
+/// continuity flow calls it after the remote manifest has been applied.
 #[tauri::command]
 pub fn cmd_drive_ensure_imported_layout(
     app_handle: AppHandle,
@@ -10012,6 +10296,201 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.next().unwrap(), sqlite::State::Row);
         assert_eq!(remaining.read::<i64, _>(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn repair_imported_channel_folders_restores_only_provably_hidden_live_tree() {
+        let db = memory_db();
+        let channel_id = "a".repeat(32);
+        let root_id = imported_directory_id(&channel_id);
+        let doraemon_id = "b".repeat(32);
+        let season_id = "c".repeat(32);
+        let empty_sibling_id = "d".repeat(32);
+        let episode_id = "e".repeat(32);
+
+        db.execute(format!(
+            "INSERT INTO logical_channels
+             (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+             VALUES ('{channel_id}', 992, 'Cartoons', 'owner', 1, 1, 1);
+             INSERT INTO logical_files
+             (file_id,logical_channel_id,first_message_id,display_name,total_size,
+              mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+             VALUES ('{episode_id}','{channel_id}',322,'S02 merged[E53-62].mkv',123,
+                     'video/x-matroska',1,NULL,1,100,'complete');
+             INSERT INTO drive_directories
+             (id,parent_id,name,backing_logical_channel_id,created_at,updated_at,trashed_at)
+             VALUES
+             ('{root_id}',NULL,'Cartoons','{channel_id}',1,50,50),
+             ('{doraemon_id}','{root_id}','Doraemon',NULL,2,50,50),
+             ('{season_id}','{doraemon_id}','season2',NULL,3,50,50),
+             ('{empty_sibling_id}','{root_id}','Empty collection',NULL,4,50,50);
+             INSERT INTO drive_file_entries
+             (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+              encryption_version,plaintext_size,crypto_id)
+             VALUES
+             ('import-{episode_id}','{episode_id}','{season_id}',
+              'S02 merged[E53-62].mkv',100,100,NULL,0,123,NULL);"
+        ))
+        .unwrap();
+
+        let restored = repair_imported_channel_folder_tombstones(&db).unwrap();
+        assert_eq!(
+            restored, 4,
+            "a fully tombstoned imported tree with live files must restore as one tree"
+        );
+
+        let paths = drive_channel_file_paths(&db, &channel_id).unwrap();
+        assert_eq!(
+            paths.directories,
+            vec![
+                "Doraemon".to_string(),
+                "Empty collection".to_string(),
+                "Doraemon/season2".to_string()
+            ]
+        );
+        assert_eq!(
+            paths.file_paths.get(&episode_id).map(String::as_str),
+            Some("Doraemon/season2")
+        );
+        assert_eq!(
+            repair_imported_channel_folder_tombstones(&db).unwrap(),
+            0,
+            "re-running repair must be idempotent"
+        );
+
+        let mut parents = db
+            .prepare(format!(
+                "SELECT parent_id FROM drive_directories WHERE id='{doraemon_id}'"
+            ))
+            .unwrap();
+        assert_eq!(parents.next().unwrap(), sqlite::State::Row);
+        assert_eq!(parents.read::<String, _>(0).unwrap(), root_id);
+        let mut season_parent = db
+            .prepare(format!(
+                "SELECT parent_id FROM drive_directories WHERE id='{season_id}'"
+            ))
+            .unwrap();
+        assert_eq!(season_parent.next().unwrap(), sqlite::State::Row);
+        assert_eq!(season_parent.read::<String, _>(0).unwrap(), doraemon_id);
+
+        let preserved = db
+            .prepare(format!(
+                "SELECT directory_id FROM drive_file_entries WHERE file_id='{episode_id}'"
+            ))
+            .unwrap();
+        let mut preserved = preserved;
+        assert_eq!(preserved.next().unwrap(), sqlite::State::Row);
+        assert_eq!(
+            preserved.read::<String, _>(0).unwrap(),
+            season_id,
+            "repair must never relocate file entries"
+        );
+
+        let mut state = db
+            .prepare("SELECT dirty FROM drive_state WHERE singleton=1")
+            .unwrap();
+        assert_eq!(state.next().unwrap(), sqlite::State::Row);
+        assert_eq!(state.read::<i64, _>(0).unwrap(), 1);
+    }
+
+    #[test]
+    fn repair_imported_channel_folders_restores_only_required_ancestors() {
+        let db = memory_db();
+        let channel_id = "f".repeat(32);
+        let root_id = imported_directory_id(&channel_id);
+        let doraemon_id = "1".repeat(32);
+        let season_id = "2".repeat(32);
+        let intentionally_trashed_empty_id = "3".repeat(32);
+        let episode_id = "4".repeat(32);
+
+        db.execute(format!(
+            "INSERT INTO logical_channels
+             (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+             VALUES ('{channel_id}', 993, 'Cartoons', 'owner', 1, 1, 1);
+             INSERT INTO logical_files
+             (file_id,logical_channel_id,first_message_id,display_name,total_size,
+              mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+             VALUES ('{episode_id}','{channel_id}',323,'Episode.mkv',123,
+                     'video/x-matroska',1,NULL,1,100,'complete');
+             INSERT INTO drive_directories
+             (id,parent_id,name,backing_logical_channel_id,created_at,updated_at,trashed_at)
+             VALUES
+             ('{root_id}',NULL,'Cartoons','{channel_id}',1,1,NULL),
+             ('{doraemon_id}','{root_id}','Doraemon',NULL,2,50,50),
+             ('{season_id}','{doraemon_id}','season2',NULL,3,3,NULL),
+             ('{intentionally_trashed_empty_id}','{root_id}',
+              'Deleted empty folder',NULL,4,50,50);
+             INSERT INTO drive_file_entries
+             (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+              encryption_version,plaintext_size,crypto_id)
+             VALUES
+             ('import-{episode_id}','{episode_id}','{season_id}',
+              'Episode.mkv',100,100,NULL,0,123,NULL);"
+        ))
+        .unwrap();
+
+        assert_eq!(repair_imported_channel_folder_tombstones(&db).unwrap(), 1);
+        let paths = drive_channel_file_paths(&db, &channel_id).unwrap();
+        assert_eq!(
+            paths.directories,
+            vec!["Doraemon".to_string(), "Doraemon/season2".to_string()]
+        );
+        let mut intentionally_trashed = db
+            .prepare(format!(
+                "SELECT trashed_at FROM drive_directories WHERE id='{intentionally_trashed_empty_id}'"
+            ))
+            .unwrap();
+        assert_eq!(intentionally_trashed.next().unwrap(), sqlite::State::Row);
+        assert_eq!(
+            intentionally_trashed.read::<i64, _>(0).unwrap(),
+            50,
+            "an unrelated empty folder already in Trash must remain there"
+        );
+    }
+
+    #[test]
+    fn repair_imported_channel_folders_does_not_resurrect_trees_without_live_file_evidence() {
+        let db = memory_db();
+        let channel_id = "5".repeat(32);
+        let root_id = imported_directory_id(&channel_id);
+        let folder_id = "6".repeat(32);
+        let file_id = "7".repeat(32);
+
+        db.execute(format!(
+            "INSERT INTO logical_channels
+             (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+             VALUES ('{channel_id}', 994, 'Cartoons', 'owner', 1, 1, 1);
+             INSERT INTO logical_files
+             (file_id,logical_channel_id,first_message_id,display_name,total_size,
+              mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+             VALUES ('{file_id}','{channel_id}',324,'Episode.mkv',123,
+                     'video/x-matroska',1,NULL,1,100,'complete');
+             INSERT INTO drive_directories
+             (id,parent_id,name,backing_logical_channel_id,created_at,updated_at,trashed_at)
+             VALUES
+             ('{root_id}',NULL,'Cartoons','{channel_id}',1,50,50),
+             ('{folder_id}','{root_id}','Old collection',NULL,2,50,50);
+             INSERT INTO drive_file_entries
+             (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+              encryption_version,plaintext_size,crypto_id)
+             VALUES
+             ('import-{file_id}','{file_id}','{folder_id}',
+              'Episode.mkv',100,100,50,0,123,NULL);"
+        ))
+        .unwrap();
+
+        assert_eq!(repair_imported_channel_folder_tombstones(&db).unwrap(), 0);
+        let paths = drive_channel_file_paths(&db, &channel_id).unwrap();
+        assert!(paths.directories.is_empty());
+        assert!(paths.file_paths.is_empty());
+
+        let mut root = db
+            .prepare(format!(
+                "SELECT trashed_at FROM drive_directories WHERE id='{root_id}'"
+            ))
+            .unwrap();
+        assert_eq!(root.next().unwrap(), sqlite::State::Row);
+        assert_eq!(root.read::<i64, _>(0).unwrap(), 50);
     }
 
     #[test]

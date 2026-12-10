@@ -43,6 +43,7 @@ rejectText(core, 'NSFileProvider', 'portable Drive core must not depend on Apple
 const lib = read('app/src-tauri/src/lib.rs');
 requireText(lib, 'pub mod drive_fs_core;', 'Rust crate must register the shared Drive core module');
 requireText(lib, 'commands::cmd_drive_ensure_imported_layout', 'Windows post-sync folder index command must be exposed to the WebView');
+requireText(lib, 'commands::cmd_drive_repair_imported_channel_folders', 'Windows folder-tombstone recovery command must be exposed to the WebView');
 
 const mount = read('app/src-tauri/src/drive_mount.rs');
 requireText(mount, 'The native Explorer Drive is disabled on Windows', 'Windows native Explorer Drive must be disabled');
@@ -74,10 +75,22 @@ const continuity = read('app/src/hooks/useDeviceContinuity.ts');
 requireText(continuity, 'if (isWindowsPlatform) return;', 'Windows must skip native Drive auto-mount polling');
 requireText(continuity, "invoke<unknown>('cmd_drive_get_snapshot')", 'Windows must retain Telegram-backed folder metadata continuity');
 requireText(continuity, "invoke<unknown>('cmd_drive_sync_metadata')", 'Windows must retain cloud metadata sync');
+requireText(continuity, "invoke<number>('cmd_drive_repair_imported_channel_folders')", 'Windows must recover imported folder tombstones only after cloud metadata reconciliation');
 requireText(continuity, "invoke('cmd_drive_ensure_imported_layout')", 'Windows must initialize its in-app channel folder index after remote metadata sync');
+const repairIndex = continuity.indexOf("invoke<number>('cmd_drive_repair_imported_channel_folders')");
+const importIndex = continuity.indexOf("invoke('cmd_drive_ensure_imported_layout')");
+assert.ok(
+  repairIndex >= 0 && importIndex > repairIndex,
+  'Windows must restore folders hidden by stale tombstones before creating fallback imports',
+);
 const initialContinuity = continuity.slice(
   continuity.indexOf('const runInitialContinuity'),
   continuity.indexOf('const runPeriodicSync'),
+);
+assert.ok(
+  initialContinuity.indexOf('await repairWindowsChannelFolders()')
+    < initialContinuity.indexOf("invoke<unknown>('cmd_drive_sync_metadata')"),
+  'Windows must repair known local folder tombstones before publishing its local manifest',
 );
 assert.ok(
   initialContinuity.indexOf("invoke<unknown>('cmd_drive_sync_metadata')")

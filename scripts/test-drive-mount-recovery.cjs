@@ -89,7 +89,7 @@ function harness(options={}){
  });
  await test('slow initial metadata sync cannot remount after an explicit unmount',async()=>{
   const sync=deferred(),calls=['cmd_drive_mount'],snapshot={directories:[],files:[],pending:[],revision:0,dirty:false};
-  const context={authenticated:true,authResolved:true,isMobile:false,setState:()=>{},
+  const context={authenticated:true,authResolved:true,isMobile:false,isWindowsPlatform:false,setState:()=>{},
    initialSnapshotRef:{current:null},startupCryptoCheckPendingRef:{current:true},shouldDetachNativeDriveRef:{current:false},
    classifyDeviceContinuity:()=>({directoryCount:0,fileCount:0,restoredFromRemote:false,needsDriveUnlock:false,syncSource:null}),
    validateDriveSnapshot:v=>v,validateDriveSyncResult:v=>v,validateDriveCryptoStatus:v=>v,

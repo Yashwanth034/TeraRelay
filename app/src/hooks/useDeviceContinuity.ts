@@ -174,6 +174,17 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
     let removePeriodicVisible = () => {};
     let periodicSyncInFlight = false;
 
+    const repairWindowsChannelFolders = async () => {
+      if (!isWindowsPlatform || disposed) return 0;
+      const restoredFolders = await invoke<number>('cmd_drive_repair_imported_channel_folders');
+      if (restoredFolders > 0 && !disposed) {
+        console.warn(
+          `[Continuity] Restored ${restoredFolders} imported channel folder record(s) hidden by stale deletion markers.`,
+        );
+      }
+      return restoredFolders;
+    };
+
     const ensureWindowsImportedLayout = async (source: string) => {
       if (!isWindowsPlatform
         || windowsImportedLayoutInitializedRef.current
@@ -181,10 +192,32 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
         || source === 'qa-local'
         || disposed) return;
       try {
+        const restoredFolders = await repairWindowsChannelFolders();
+        if (disposed) return;
+
+        if (restoredFolders > 0) {
+          try {
+            const repairSync = validateDriveSyncResult(
+              await invoke<unknown>('cmd_drive_sync_metadata'),
+            );
+            if (disposed) return;
+            publishVerifiedDriveSync(repairSync);
+          } catch (error) {
+            if (!disposed) {
+              console.warn(
+                '[Continuity] Folder visibility repaired locally; remote publication will retry during the next metadata sync:',
+                error,
+              );
+            }
+          }
+        }
+
         await invoke('cmd_drive_ensure_imported_layout');
         windowsImportedLayoutInitializedRef.current = true;
       } catch (error) {
-        if (!disposed) console.warn('[Continuity] Windows in-app folder index initialization deferred:', error);
+        if (!disposed) {
+          console.warn('[Continuity] Windows in-app folder index initialization deferred:', error);
+        }
       }
     };
 
@@ -226,7 +259,20 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
       let syncResult: DriveSyncResultLike | null = null;
       let syncError: unknown = null;
+      if (isWindowsPlatform) {
+        try {
+          // Repair a locally tombstoned imported tree before allowing a dirty
+          // local manifest to be merged back into Telegram.
+          await repairWindowsChannelFolders();
+        } catch (error) {
+          syncError = error;
+          if (!disposed) {
+            console.warn('[Continuity] Windows folder recovery failed; skipping metadata publication until it is safe:', error);
+          }
+        }
+      }
       try {
+        if (syncError) throw syncError;
         syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
         if (!disposed) publishVerifiedDriveSync(syncResult);
         await ensureWindowsImportedLayout(syncResult.source);
@@ -299,6 +345,8 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
       periodicSyncInFlight = true;
       try {
+        await repairWindowsChannelFolders();
+        if (disposed) return;
         const syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
         if (disposed) return;
         await ensureWindowsImportedLayout(syncResult.source);

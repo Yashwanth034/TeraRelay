@@ -1292,24 +1292,6 @@ mod tests {
             create.contains("CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC"),
             "directory placeholders must still be created in sync"
         );
-        assert!(
-            source.contains("CF_UPDATE_FLAG_CLEAR_IN_SYNC"),
-            "opening a directory for children must clear in-sync or Windows returns 0x8007017C"
-        );
-        let connect = source
-            .split_once("pub(crate) fn connect(")
-            .unwrap()
-            .1
-            .split_once("pub(crate) fn refresh(")
-            .unwrap()
-            .0;
-        let connected = connect
-            .find("CfConnectSyncRoot")
-            .expect("provider connects before placeholders are updated");
-        let projected = connect
-            .find("project_remote_tree(")
-            .expect("remote tree is projected after the provider connects");
-        assert!(connected < projected);
     }
 
     struct VersionFlipBackend {

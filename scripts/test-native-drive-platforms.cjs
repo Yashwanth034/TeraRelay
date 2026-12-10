@@ -150,8 +150,11 @@ assert.ok(reparseStart >= 0 && reparseEnd > reparseStart, 'Windows is_reparse_po
 const reparseBody = windowsProvider.slice(reparseStart, reparseEnd);
 requireText(reparseBody, 'std::fs::symlink_metadata(path)', 'Windows reparse-point inspection must examine the path itself without following links');
 rejectText(reparseBody, 'std::fs::metadata(path)', 'Windows reparse-point inspection must not follow links before checking FILE_ATTRIBUTE_REPARSE_POINT');
-requireText(windowsProvider, 'CfGetPlaceholderStateFromAttributeTag', 'Windows traversal must distinguish Cloud Files placeholders from foreign reparse points');
-requireText(windowsProvider, 'CF_PLACEHOLDER_STATE_PLACEHOLDER', 'Windows traversal must require the Cloud Files placeholder state before descending through a reparse directory');
+requireText(windowsProvider, 'CfGetPlaceholderInfo', 'Windows traversal must query Cloud Files placeholder metadata instead of relying on reparse tags that may be masked');
+requireText(windowsProvider, 'CF_PLACEHOLDER_INFO_STANDARD', 'Windows traversal must request standard Cloud Files placeholder metadata');
+requireText(windowsProvider, 'fn is_not_a_cloud_file_error(', 'Windows placeholder detection must classify only documented non-cloud-file statuses');
+requireText(windowsProvider, 'if is_not_a_cloud_file_error(code) {', 'Windows placeholder detection must propagate unexpected CfAPI errors instead of treating them as ordinary files');
+requireText(windowsProvider, 'let state = placeholder_state(&path)?.ok_or_else(|| {', 'Windows traversal must require verified provider identity before descending through a Cloud Files placeholder');
 requireText(windowsProvider, 'fn is_cloud_placeholder(', 'Windows traversal must have an explicit Cloud Files placeholder classifier');
 requireText(windowsProvider, 'if reparse && !is_cloud_placeholder(&path)?', 'Windows local traversal must skip foreign directory reparse points instead of following them');
 const watcherEventStart = windowsProvider.indexOf('fn process_watcher_event(');

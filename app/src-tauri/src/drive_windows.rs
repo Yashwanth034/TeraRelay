@@ -460,22 +460,16 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
 
     let name = wide(&item.name);
     let identity = encode_provider_identity(&item.id).map_err(|e| e.to_string())?;
-    // Windows rejects MARK_IN_SYNC on a directory unless population is also
-    // disabled (ERROR_CLOUD_FILE_INVALID_REQUEST, 0x8007017C). Create the
-    // directory in that accepted state, then project_remote_tree opens it for
-    // children before any of them are added and seals it only after the walk.
-    let flags = if item.kind == DriveNodeKind::Directory {
-        CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
-            | CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
-    } else {
-        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
-    };
     let mut info = CF_PLACEHOLDER_CREATE_INFO {
         RelativeFileName: PCWSTR(name.as_ptr()),
         FsMetadata: metadata_to_fs(item),
         FileIdentity: identity.as_ptr().cast(),
         FileIdentityLength: identity.len() as u32,
-        Flags: flags,
+        // A directory marked fully populated at creation rejects every child
+        // created afterwards. Explorer then shows an empty folder even though
+        // the files are still in the Drive. Children are added first, and the
+        // directory is sealed only after that walk finishes.
+        Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
         ..Default::default()
     };
     let parent_wide = wide_path(parent);

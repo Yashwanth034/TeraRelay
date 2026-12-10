@@ -2917,6 +2917,24 @@ pub fn cmd_drive_get_channel_file_paths(
     drive_channel_file_paths(&conn, &logical_id)
 }
 
+/// Initialize fallback channel entries after remote metadata reconciliation.
+/// Windows no longer has an Explorer mount to trigger this importer, so the
+/// desktop continuity flow calls it once the remote manifest has been applied.
+#[tauri::command]
+pub fn cmd_drive_ensure_imported_layout(
+    app_handle: AppHandle,
+    db_pool: State<'_, DbConnection>,
+) -> Result<bool, String> {
+    let changed = {
+        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
+        ensure_imported_layout(&conn)?
+    };
+    if changed {
+        notify_native_drive_metadata_changed(&app_handle, None, None);
+    }
+    Ok(changed)
+}
+
 fn ensure_imported_channel_drive_root(
     conn: &sqlite::Connection,
     logical_channel_id: &str,
@@ -9994,6 +10012,87 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.next().unwrap(), sqlite::State::Row);
         assert_eq!(remaining.read::<i64, _>(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn windows_in_app_import_after_remote_restore_preserves_episode_folder_placement() {
+        let db = memory_db();
+        let channel_id = "e".repeat(32);
+        let file_id = "f".repeat(32);
+        db.execute(format!(
+            "INSERT INTO logical_channels
+             (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+             VALUES ('{channel_id}', 991, 'Cartoons', 'owner', 1, 1, 1);
+             INSERT INTO logical_files
+             (file_id,logical_channel_id,first_message_id,display_name,total_size,
+              mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+             VALUES ('{file_id}','{channel_id}',321,'S02 merged[E53-62].mkv',123,
+                     'video/x-matroska',1,NULL,1,100,'complete');"
+        ))
+        .unwrap();
+
+        let mut remote = build_manifest(&db).unwrap();
+        remote.revision += 10;
+        let root_id = imported_directory_id(&channel_id);
+        let collection_id = "c".repeat(32);
+        let season_id = "d".repeat(32);
+        remote.directories.push(DriveDirectoryRecord {
+            id: root_id.clone(),
+            parent_id: None,
+            name: "Cartoons".into(),
+            backing_logical_channel_id: Some(channel_id.clone()),
+            created_at: 1,
+            updated_at: 1,
+            trashed_at: None,
+        });
+        remote.directories.push(DriveDirectoryRecord {
+            id: collection_id.clone(),
+            parent_id: Some(root_id),
+            name: "Doraemon".into(),
+            backing_logical_channel_id: None,
+            created_at: 2,
+            updated_at: 2,
+            trashed_at: None,
+        });
+        remote.directories.push(DriveDirectoryRecord {
+            id: season_id.clone(),
+            parent_id: Some(collection_id),
+            name: "season2".into(),
+            backing_logical_channel_id: None,
+            created_at: 3,
+            updated_at: 3,
+            trashed_at: None,
+        });
+        remote.entries.push(DriveEntryRecord {
+            entry_id: format!("import-{file_id}"),
+            file_id: file_id.clone(),
+            directory_id: Some(season_id),
+            display_name: "S02 merged[E53-62].mkv".into(),
+            created_at: 100,
+            updated_at: 200,
+            encryption_version: 0,
+            plaintext_size: Some(123),
+            crypto_id: None,
+            content_fingerprint: None,
+            trashed_at: None,
+        });
+
+        // Windows now reconciles remote metadata before creating fallback
+        // imports, so an already-indexed Telegram file keeps its real folder.
+        apply_manifest(&db, &remote).unwrap();
+        assert!(!ensure_imported_layout(&db).unwrap());
+
+        let paths = drive_channel_file_paths(&db, &channel_id).unwrap();
+        assert_eq!(
+            paths.directories,
+            vec!["Doraemon".to_string(), "Doraemon/season2".to_string()],
+            "the restored folder names must remain visible in the Windows in-app feed"
+        );
+        assert_eq!(
+            paths.file_paths.get(&file_id).map(String::as_str),
+            Some("Doraemon/season2"),
+            "episodes must stay inside their original season folder"
+        );
     }
 
     #[test]

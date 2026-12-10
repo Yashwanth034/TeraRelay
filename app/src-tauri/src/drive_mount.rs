@@ -13185,15 +13185,10 @@ pub fn cmd_drive_recover_pending(
     db_pool: State<'_, DbConnection>,
     telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveRecoveryResult, String> {
-    // Windows has no native Explorer mount to materialize imported channel
-    // folders. Keep the in-app Telegram-backed folder index initialized here.
-    {
-        let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-        crate::commands::drive_metadata::ensure_imported_layout(&conn)?;
-    }
-
     // Pending writes belong to the in-app Telegram-backed folder model, not
     // the retired Windows Explorer projection. Keep recovery enabled.
+    // Imported fallback entries are initialized separately, only after remote
+    // Drive metadata has been reconciled, so they cannot override real folders.
     let summary = build_drive_fs_core(
         &app_handle,
         state.inner(),

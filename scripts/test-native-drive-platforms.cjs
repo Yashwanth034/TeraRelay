@@ -42,6 +42,7 @@ rejectText(core, 'NSFileProvider', 'portable Drive core must not depend on Apple
 
 const lib = read('app/src-tauri/src/lib.rs');
 requireText(lib, 'pub mod drive_fs_core;', 'Rust crate must register the shared Drive core module');
+requireText(lib, 'commands::cmd_drive_ensure_imported_layout', 'Windows post-sync folder index command must be exposed to the WebView');
 
 const mount = read('app/src-tauri/src/drive_mount.rs');
 requireText(mount, 'The native Explorer Drive is disabled on Windows', 'Windows native Explorer Drive must be disabled');
@@ -55,6 +56,7 @@ const windowsRecoveryMatch = mount.match(/#\[cfg\(target_os = "windows"\)\]\s*#\
 assert.ok(windowsRecoveryMatch, 'Windows pending-write recovery command must remain available');
 requireText(windowsRecoveryMatch[0], 'build_drive_fs_core', 'Windows must keep in-app pending-write recovery');
 requireText(windowsRecoveryMatch[0], '.recover_pending()', 'Windows pending writes must be recovered without Explorer');
+rejectText(windowsRecoveryMatch[0], 'ensure_imported_layout', 'Windows must not create fallback root entries before remote metadata sync');
 rejectText(windowsRecoveryMatch[0], 'drive_windows', 'pending-write recovery must not call the retired Explorer provider');
 requireText(mount, 'impl DriveFsBackend for TeraRelayFs', 'Linux Drive engine must implement the shared Drive backend contract');
 requireText(mount, 'DriveFsCore::new', 'Linux FUSE adapter must be constructed through the shared Drive core');
@@ -72,6 +74,16 @@ const continuity = read('app/src/hooks/useDeviceContinuity.ts');
 requireText(continuity, 'if (isWindowsPlatform) return;', 'Windows must skip native Drive auto-mount polling');
 requireText(continuity, "invoke<unknown>('cmd_drive_get_snapshot')", 'Windows must retain Telegram-backed folder metadata continuity');
 requireText(continuity, "invoke<unknown>('cmd_drive_sync_metadata')", 'Windows must retain cloud metadata sync');
+requireText(continuity, "invoke('cmd_drive_ensure_imported_layout')", 'Windows must initialize its in-app channel folder index after remote metadata sync');
+const initialContinuity = continuity.slice(
+  continuity.indexOf('const runInitialContinuity'),
+  continuity.indexOf('const runPeriodicSync'),
+);
+assert.ok(
+  initialContinuity.indexOf("invoke<unknown>('cmd_drive_sync_metadata')")
+    < initialContinuity.indexOf('await ensureWindowsImportedLayout(syncResult.source)'),
+  'Windows startup must reconcile remote folder placements before fallback imports',
+);
 const topBar = read('app/src/components/desktop/dashboard/TopBar.tsx');
 requireText(topBar, "import { isWindowsPlatform } from '../../../utils';", 'TopBar must use native platform detection');
 const settingsModal = read('app/src/components/desktop/dashboard/SettingsModal.tsx');

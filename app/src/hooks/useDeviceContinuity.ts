@@ -50,6 +50,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
   const [state, setState] = useState<DeviceContinuityState>(EMPTY_STATE);
   const initialSnapshotRef = useRef<DriveSnapshotLike | null>(null);
   const startupCryptoCheckPendingRef = useRef(true);
+  const windowsImportedLayoutInitializedRef = useRef(false);
   const shouldDetachNativeDriveRef = useRef(false);
   shouldDetachNativeDriveRef.current = authResolved && !authenticated && !isMobile && !isWindowsPlatform;
 
@@ -157,6 +158,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
     if (!authenticated) {
       initialSnapshotRef.current = null;
       startupCryptoCheckPendingRef.current = true;
+      windowsImportedLayoutInitializedRef.current = false;
       setState(EMPTY_STATE);
       // Native Drive is owned by the native application lifecycle, not by the
       // WebView. Only a resolved signed-out state should detach it; transient
@@ -171,6 +173,20 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
     let syncTimer: number | undefined;
     let removePeriodicVisible = () => {};
     let periodicSyncInFlight = false;
+
+    const ensureWindowsImportedLayout = async (source: string) => {
+      if (!isWindowsPlatform
+        || windowsImportedLayoutInitializedRef.current
+        || source === 'deferred-playback'
+        || source === 'qa-local'
+        || disposed) return;
+      try {
+        await invoke('cmd_drive_ensure_imported_layout');
+        windowsImportedLayoutInitializedRef.current = true;
+      } catch (error) {
+        if (!disposed) console.warn('[Continuity] Windows in-app folder index initialization deferred:', error);
+      }
+    };
 
     const runInitialContinuity = async () => {
       setState(current => ({ ...current, phase: 'restoring', error: null, securityError: null }));
@@ -213,6 +229,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
       try {
         syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
         if (!disposed) publishVerifiedDriveSync(syncResult);
+        await ensureWindowsImportedLayout(syncResult.source);
       } catch (error) {
         syncError = error;
         if (!disposed) console.warn('[Continuity] Initial Drive metadata sync deferred:', error);
@@ -283,6 +300,8 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
       periodicSyncInFlight = true;
       try {
         const syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
+        if (disposed) return;
+        await ensureWindowsImportedLayout(syncResult.source);
         if (disposed) return;
         publishVerifiedDriveSync(syncResult);
         const after = validateDriveSnapshot(await invoke<unknown>('cmd_drive_get_snapshot'));

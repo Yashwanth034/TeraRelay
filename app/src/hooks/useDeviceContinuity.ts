@@ -60,7 +60,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
   // Provider recovery must not wait for Telegram metadata sync to finish.
   useEffect(() => {
-    if (!authenticated || isMobile || isWindowsPlatform) return;
+    if (!authenticated || isMobile) return;
     let disposed = false;
     let inFlight = false;
     let pendingRecoveryTicks = 0;
@@ -71,6 +71,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
     const recoverNativeDrive = async () => {
       if (disposed || inFlight) return;
+      if (isWindowsPlatform) return;
       inFlight = true;
       pendingRecoveryTicks = 0;
       try {

@@ -69,7 +69,7 @@ assert.ok(!exists('app/src-tauri/src/drive_windows.rs'), 'retired Windows Cloud 
 requireText(lib, 'pub mod drive_provider_ipc;', 'macOS File Provider remains registered');
 requireText(lib, 'pub mod drive_posix;', 'portable and Linux Drive code remains available');
 const continuity = read('app/src/hooks/useDeviceContinuity.ts');
-requireText(continuity, 'if (!authenticated || isMobile || isWindowsPlatform) return;', 'Windows must skip native Drive auto-mount polling');
+requireText(continuity, 'if (isWindowsPlatform) return;', 'Windows must skip native Drive auto-mount polling');
 requireText(continuity, "invoke<unknown>('cmd_drive_get_snapshot')", 'Windows must retain Telegram-backed folder metadata continuity');
 requireText(continuity, "invoke<unknown>('cmd_drive_sync_metadata')", 'Windows must retain cloud metadata sync');
 const topBar = read('app/src/components/desktop/dashboard/TopBar.tsx');

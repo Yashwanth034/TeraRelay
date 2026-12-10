@@ -1281,8 +1281,16 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            !create.contains("CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION"),
-            "creating a directory must not seal it before its files exist"
+            create.contains("DriveNodeKind::Directory"),
+            "directory placeholders need a different Cloud Files create flag than files"
+        );
+        assert!(
+            create.contains("CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION"),
+            "Windows returns 0x8007017C if a directory is marked in sync while population stays enabled"
+        );
+        assert!(
+            create.contains("CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC"),
+            "directory placeholders must still be created in sync"
         );
     }
 

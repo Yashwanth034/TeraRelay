@@ -513,7 +513,9 @@ fn set_directory_population(path: &Path, allow_children: bool) -> Result<(), Str
                 )
             })?;
     let flags = if allow_children {
-        CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION
+        // A directory created in sync cannot accept children until that bit is
+        // cleared. Enabling population alone returns 0x8007017C.
+        CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION | CF_UPDATE_FLAG_CLEAR_IN_SYNC
     } else {
         CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
     };
@@ -1470,17 +1472,11 @@ pub(crate) fn reconcile_local_tree(
     apply_offline_projection_actions(core, root, baseline.as_deref().unwrap_or(&[]), &actions)?;
     walk_local(core, mount_state, root, root, 0)?;
     // Before CfConnectSyncRoot there are no provider callbacks to suppress.
+    // Remote placeholders are projected only after the provider is connected.
+    // CfUpdatePlaceholder returns 0x8007017C on a directory that is not yet
+    // backed by a connected sync root, and the mount then stops with an empty Drive.
     prune_stale_placeholders(core, root, root, 0, None)?;
-    let mut projected_items = 0;
-    project_remote_tree(
-        core,
-        db_pool,
-        &DriveNodeId::Root,
-        root,
-        0,
-        &mut projected_items,
-    )?;
-    save_projection_ledger(db_pool, &collect_remote_projection(core)?)
+    Ok(())
 }
 
 fn reconcile_connected_tree(context: &WindowsCallbackContext) -> Result<(), String> {
@@ -2082,13 +2078,14 @@ pub(crate) fn connect(
     }
     .map_err(|e| format!("Could not connect TeraRelay Windows Cloud Files provider: {e}"))?;
 
-    let (watcher, running, worker) = match start_watcher(core, mount_state.clone(), root.clone()) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = unsafe { CfDisconnectSyncRoot(connection_key) };
-            return Err(error);
-        }
-    };
+    let (watcher, running, worker) =
+        match start_watcher(core.clone(), mount_state.clone(), root.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = unsafe { CfDisconnectSyncRoot(connection_key) };
+                return Err(error);
+            }
+        };
     *slot = Some(WindowsDriveProvider {
         connection_key,
         _callback_context: context,
@@ -2097,6 +2094,25 @@ pub(crate) fn connect(
         watcher_thread: Some(worker),
         root: root.clone(),
     });
+    // Drop the lock before projecting. Placeholder updates need the provider
+    // connection that was just stored, and project_remote_tree does not use it.
+    drop(slot);
+    let mut projected_items = 0;
+    if let Err(error) = project_remote_tree(
+        &core,
+        db_pool,
+        &DriveNodeId::Root,
+        &root,
+        0,
+        &mut projected_items,
+    ) {
+        disconnect();
+        return Err(error);
+    }
+    if let Err(error) = save_projection_ledger(db_pool, &collect_remote_projection(&core)?) {
+        disconnect();
+        return Err(error);
+    }
     Ok(root)
 }
 

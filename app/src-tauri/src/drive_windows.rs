@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_A_CLOUD_FILE, STATUS_CLOUD_FILE_ACCESS_DENIED,
+    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_NOT_A_CLOUD_FILE, STATUS_CLOUD_FILE_ACCESS_DENIED,
     STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_NOT_A_CLOUD_FILE, STATUS_SUCCESS,
 };
 use windows::Win32::Storage::CloudFilters::*;
@@ -542,9 +542,16 @@ fn project_remote_tree(
 }
 
 fn is_not_a_cloud_file_error(code: u32) -> bool {
+    let invalid_function = 0x8007_0000 | ERROR_INVALID_FUNCTION.0;
     let win32_error = 0x8007_0000 | ERROR_NOT_A_CLOUD_FILE.0;
     let status_error = STATUS_NOT_A_CLOUD_FILE.0 as u32;
-    code == win32_error || code == status_error || code == (status_error | 0x1000_0000)
+    // CfGetPlaceholderInfo documents failure for non-placeholder files but does
+    // not prescribe one HRESULT. Windows also returns ERROR_INVALID_FUNCTION
+    // for ordinary files/directories that are not Cloud Files placeholders.
+    code == invalid_function
+        || code == win32_error
+        || code == status_error
+        || code == (status_error | 0x1000_0000)
 }
 
 fn is_cloud_placeholder(path: &Path) -> Result<bool, String> {
@@ -1931,6 +1938,7 @@ mod tests {
 
     #[test]
     fn cfapi_non_placeholder_errors_are_distinguished_from_query_failures() {
+        assert!(is_not_a_cloud_file_error(0x8007_0001));
         assert!(is_not_a_cloud_file_error(0x8007_0178));
         assert!(is_not_a_cloud_file_error(0xC000_CF07));
         assert!(is_not_a_cloud_file_error(0xD000_CF07));

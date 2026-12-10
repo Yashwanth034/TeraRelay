@@ -583,11 +583,21 @@ fn is_cloud_placeholder(path: &Path) -> Result<bool, String> {
             Some(&mut returned),
         )
     };
-    unsafe { CloseHandle(handle) };
+    let close_result = unsafe { CloseHandle(handle) };
 
     match result {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            close_result.map_err(|error| {
+                format!("Could not close Windows Drive item metadata handle: {error}")
+            })?;
+            Ok(true)
+        }
         Err(error) => {
+            if let Err(close_error) = close_result {
+                log::warn!(
+                    "Could not close Windows Drive item metadata handle after a failed placeholder query: {close_error}"
+                );
+            }
             let code = error.code().0 as u32;
             if is_not_a_cloud_file_error(code) {
                 Ok(false)

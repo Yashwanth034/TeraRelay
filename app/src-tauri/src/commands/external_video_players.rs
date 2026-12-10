@@ -177,6 +177,79 @@ fn detect_windows_player(
         .map(|path| PlayerLaunchTarget::direct(id, name, path))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn mpv_standard_locations(
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    program_data: Option<&Path>,
+    scoop_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+
+    if let Some(root) = local_app_data {
+        locations.extend([
+            root.join("Programs").join("mpv").join("mpv.exe"),
+            root.join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("mpv.exe"),
+        ]);
+
+        let packages = root.join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(entries) = std::fs::read_dir(packages) {
+            let mut packages: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    (name.to_ascii_lowercase().contains("mpv")
+                        && entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .then_some(entry.path())
+                })
+                .collect();
+            packages.sort();
+            for package in packages {
+                locations.extend([
+                    package.join("mpv.exe"),
+                    package.join("bin").join("mpv.exe"),
+                    package.join("current").join("mpv.exe"),
+                ]);
+            }
+        }
+    }
+
+    if let Some(root) = user_profile {
+        locations.extend([
+            root.join("scoop")
+                .join("apps")
+                .join("mpv")
+                .join("current")
+                .join("mpv.exe"),
+            root.join("scoop").join("shims").join("mpv.exe"),
+        ]);
+    }
+    if let Some(root) = scoop_root {
+        locations.extend([
+            root.join("apps")
+                .join("mpv")
+                .join("current")
+                .join("mpv.exe"),
+            root.join("shims").join("mpv.exe"),
+        ]);
+    }
+
+    for root in [program_files, program_files_x86].into_iter().flatten() {
+        locations.push(root.join("mpv").join("mpv.exe"));
+    }
+    if let Some(root) = program_data {
+        locations.push(root.join("chocolatey").join("bin").join("mpv.exe"));
+    }
+
+    locations
+}
+
 #[cfg(target_os = "windows")]
 fn detect_windows_players() -> Vec<PlayerLaunchTarget> {
     let mut players = Vec::new();
@@ -188,11 +261,14 @@ fn detect_windows_players() -> Vec<PlayerLaunchTarget> {
         .flatten()
         .map(|root| root.join("VideoLAN").join("VLC").join("vlc.exe"))
         .collect();
-    let mpv_locations: Vec<PathBuf> = program_files
-        .as_ref()
-        .map(|root| root.join("mpv").join("mpv.exe"))
-        .into_iter()
-        .collect();
+    let mpv_locations = mpv_standard_locations(
+        env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        env::var_os("USERPROFILE").as_deref().map(Path::new),
+        program_files.as_deref().map(Path::new),
+        program_files_x86.as_deref().map(Path::new),
+        env::var_os("ProgramData").as_deref().map(Path::new),
+        env::var_os("SCOOP").as_deref().map(Path::new),
+    );
 
     if let Some(player) = detect_windows_player("mpv", "MPV", &mpv_locations) {
         players.push(player);
@@ -290,6 +366,30 @@ fn build_authenticated_stream_url(
     )
 }
 
+fn with_playback_cache_metadata(
+    mut url: String,
+    folder_id: Option<i64>,
+    message_id: i32,
+    expected_size: Option<u64>,
+    logical_file_id: Option<&str>,
+) -> String {
+    let Some(expected_size) = expected_size.filter(|size| *size > 0) else {
+        return url;
+    };
+    let message_id_text = message_id.to_string();
+    if let Ok(cache_key) = crate::commands::video_cache::stable_cache_key(
+        folder_id,
+        logical_file_id,
+        &message_id_text,
+        "",
+    ) {
+        url.push_str(&format!(
+            "&cacheKey={cache_key}&expectedSize={expected_size}"
+        ));
+    }
+    url
+}
+
 #[tauri::command]
 pub fn cmd_list_external_video_players() -> Vec<ExternalVideoPlayer> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -382,6 +482,8 @@ pub fn cmd_open_video_with_app(
     app_id: String,
     message_id: i32,
     folder_id: Option<i64>,
+    file_size: Option<u64>,
+    logical_file_id: Option<String>,
     stream: State<'_, StreamConfig>,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -403,7 +505,13 @@ pub fn cmd_open_video_with_app(
             .find(|candidate| candidate.id().as_deref() == Some(app.id.as_str()))
             .ok_or_else(|| "That video player is no longer available.".to_string())?;
 
-        let url = build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id);
+        let url = with_playback_cache_metadata(
+            build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id),
+            folder_id,
+            message_id,
+            file_size,
+            logical_file_id.as_deref(),
+        );
         launcher
             .launch_uris(&[url.as_str()], None::<&gio::AppLaunchContext>)
             .map_err(|error| format!("Could not open video in {}: {error}", app.name))
@@ -411,7 +519,14 @@ pub fn cmd_open_video_with_app(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app_id, message_id, folder_id, stream);
+        let _ = (
+            app_id,
+            message_id,
+            folder_id,
+            file_size,
+            logical_file_id,
+            stream,
+        );
         Err("Choosing another video player is currently supported on Linux desktop.".to_string())
     }
 }
@@ -421,11 +536,20 @@ pub fn cmd_open_video_in_external_player(
     player_id: String,
     message_id: i32,
     folder_id: Option<i64>,
+    file_size: Option<u64>,
+    logical_file_id: Option<String>,
     stream: State<'_, StreamConfig>,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (player_id, message_id, folder_id, stream);
+        let _ = (
+            player_id,
+            message_id,
+            folder_id,
+            file_size,
+            logical_file_id,
+            stream,
+        );
         return Err("External video players are available only on desktop.".to_string());
     }
 
@@ -446,7 +570,13 @@ pub fn cmd_open_video_in_external_player(
         // Use the app's authenticated IPv4 loopback stream endpoint directly.
         // This preserves Telegram-backed streaming and HTTP Range seeking; it
         // never exports Telegram credentials or writes a second media copy.
-        let url = build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id);
+        let url = with_playback_cache_metadata(
+            build_authenticated_stream_url(stream.port, &stream.token, folder_id, message_id),
+            folder_id,
+            message_id,
+            file_size,
+            logical_file_id.as_deref(),
+        );
         target.spawn(&url)
     }
 }
@@ -489,6 +619,102 @@ mod tests {
             build_authenticated_stream_url(18765, "a b&c", Some(9001), 77),
             "http://127.0.0.1:18765/stream/9001/77?token=a%20b%26c&native=true"
         );
+    }
+
+    #[test]
+    fn external_stream_urls_carry_cache_identity_and_expected_size() {
+        let url = with_playback_cache_metadata(
+            "http://127.0.0.1:1455/stream/home/42?token=abc".to_string(),
+            None,
+            42,
+            Some(1234),
+            None,
+        );
+        assert_eq!(
+            url,
+            "http://127.0.0.1:1455/stream/home/42?token=abc&cacheKey=0-42&expectedSize=1234"
+        );
+
+        let logical = with_playback_cache_metadata(
+            "http://127.0.0.1:1455/stream/-7/42?token=abc".to_string(),
+            Some(-7),
+            42,
+            Some(1234),
+            Some("lf:stable-id"),
+        );
+        assert!(logical.contains("&cacheKey=stable-id&expectedSize=1234"));
+        assert_eq!(
+            with_playback_cache_metadata(
+                "http://127.0.0.1:1455/stream/home/42?token=abc".to_string(),
+                None,
+                42,
+                Some(0),
+                None,
+            ),
+            "http://127.0.0.1:1455/stream/home/42?token=abc"
+        );
+    }
+
+    #[test]
+    fn mpv_discovery_includes_user_winget_scoop_and_both_program_files_roots() {
+        let root = std::env::temp_dir().join(format!(
+            "terarelay-mpv-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let local = root.join("Local");
+        let home = root.join("Home");
+        let pf = root.join("ProgramFiles");
+        let pf86 = root.join("ProgramFilesX86");
+        let data = root.join("ProgramData");
+        let scoop = root.join("CustomScoop");
+        let winget_package = local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages")
+            .join("Shinchiro.MPV_Microsoft.Winget.Source_123");
+        std::fs::create_dir_all(&winget_package).unwrap();
+
+        let locations = mpv_standard_locations(
+            Some(&local),
+            Some(&home),
+            Some(&pf),
+            Some(&pf86),
+            Some(&data),
+            Some(&scoop),
+        );
+        assert!(locations.contains(&local.join("Programs").join("mpv").join("mpv.exe")));
+        assert!(locations.contains(
+            &local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("mpv.exe")
+        ));
+        assert!(locations.contains(&winget_package.join("mpv.exe")));
+        assert!(locations.contains(
+            &home
+                .join("scoop")
+                .join("apps")
+                .join("mpv")
+                .join("current")
+                .join("mpv.exe")
+        ));
+        assert!(locations.contains(
+            &scoop
+                .join("apps")
+                .join("mpv")
+                .join("current")
+                .join("mpv.exe")
+        ));
+        assert!(locations.contains(&pf.join("mpv").join("mpv.exe")));
+        assert!(locations.contains(&pf86.join("mpv").join("mpv.exe")));
+        assert!(locations.contains(&data.join("chocolatey").join("bin").join("mpv.exe")));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

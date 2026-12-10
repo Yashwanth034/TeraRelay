@@ -51,6 +51,25 @@ pub fn android_upload_cache_path(
     Some(directory.join(safe_name))
 }
 
+fn remove_file_with_retry(path: &Path) -> Result<bool, String> {
+    for attempt in 0..4 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_error) if attempt < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not remove transfer partial '{}': {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Remove staged download bytes, resume journals, and leases for one transfer.
 /// The completed destination is never touched.
 pub fn cleanup_transfer_partials(
@@ -86,12 +105,18 @@ pub fn cleanup_transfer_partials(
         let path = entry.path();
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not inspect transfer partial '{}': {error}",
+                    path.display()
+                ));
+            }
         };
         if !metadata.file_type().is_file() {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        if remove_file_with_retry(&path)? {
             removed += 1;
         }
     }
@@ -110,12 +135,8 @@ pub fn cleanup_android_download_cache(
     if let Some(stable) = android_download_cache_path(cache_dir, transfer_id) {
         let stable_text = stable.to_string_lossy().into_owned();
         removed += cleanup_transfer_partials(Some(&stable_text), transfer_id)?;
-        match std::fs::remove_file(&stable) {
-            Ok(()) => removed += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("Could not remove download cache file: {error}"));
-            }
+        if remove_file_with_retry(&stable)? {
+            removed += 1;
         }
     }
 
@@ -144,7 +165,7 @@ pub fn cleanup_android_download_cache(
         }
         let path_text = entry.path().to_string_lossy().into_owned();
         removed += cleanup_transfer_partials(Some(&path_text), transfer_id)?;
-        if std::fs::remove_file(entry.path()).is_ok() {
+        if remove_file_with_retry(&entry.path())? {
             removed += 1;
         }
     }

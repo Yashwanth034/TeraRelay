@@ -35,12 +35,12 @@ export function useFileDownload(store: Store | null) {
     const { ensureFastTransferReady } = useFastTransferAuth();
     const { chooseTransferMethod } = useTransferMethod();
 
-    const cleanupTransferPartials = (item: DownloadItem) => {
-        void invoke('cmd_cleanup_transfer_partials', {
+    const cleanupTransferPartials = async (item: DownloadItem) => {
+        await invoke<number>('cmd_cleanup_transfer_partials', {
             transferId: item.id,
             destination: item.savePath || undefined,
             messageId: item.messageId,
-        }).catch(() => {});
+        });
     };
 
     // Listen for progress events from Rust
@@ -164,6 +164,11 @@ export function useFileDownload(store: Store | null) {
                     ...i, status: 'paused', speedBytesPerSec: 0,
                 } : i));
             } else if (cancelledRef.current.has(item.id)) {
+                try {
+                    await cleanupTransferPartials({ ...item, savePath: savePath || item.savePath });
+                } catch (cleanupError) {
+                    toast.error(`Download cancelled, but temporary files could not be removed: ${String(cleanupError)}`);
+                }
                 cancelledRef.current.delete(item.id);
             } else {
                 const errMsg = completed ? `Download completed, but queue save failed: ${e}` : String(e);
@@ -287,7 +292,11 @@ export function useFileDownload(store: Store | null) {
         const next = queueRef.current.filter(i => !terminal.includes(i));
         setDownloadQueue(next);
         void persist(next).catch(error => toast.error(`Could not clear downloads: ${error}`));
-        for (const item of terminal) cleanupTransferPartials(item);
+        for (const item of terminal) {
+            void cleanupTransferPartials(item).catch(error => {
+                toast.error(`Could not remove download partials for ${item.filename}: ${String(error)}`);
+            });
+        }
     };
 
     const finishCancellation = async (items: DownloadItem[]) => {
@@ -317,11 +326,11 @@ export function useFileDownload(store: Store | null) {
             if (activeIdsRef.current.has(item.id)) {
                 pausedRef.current.delete(item.id);
                 cancelledRef.current.add(item.id);
-                invoke('cmd_cancel_transfer', { transferId: item.id })
-                    .then(() => cleanupTransferPartials(item))
-                    .catch(() => {});
+                invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
             } else {
-                cleanupTransferPartials(item);
+                void cleanupTransferPartials(item).catch(error => {
+                    toast.error(`Could not remove download partials for ${item.filename}: ${String(error)}`);
+                });
             }
         }
         setDownloadQueue(q => q
@@ -339,11 +348,11 @@ export function useFileDownload(store: Store | null) {
         if (activeIdsRef.current.has(id)) {
             pausedRef.current.delete(id);
             cancelledRef.current.add(id);
-            invoke('cmd_cancel_transfer', { transferId: id })
-                .then(() => cleanupTransferPartials(item))
-                .catch(() => {});
+            invoke('cmd_cancel_transfer', { transferId: id }).catch(() => {});
         } else {
-            cleanupTransferPartials(item);
+            void cleanupTransferPartials(item).catch(error => {
+                toast.error(`Could not remove download partials for ${item.filename}: ${String(error)}`);
+            });
         }
         setDownloadQueue(q => item.status === 'pending'
             ? q.filter(i => i.id !== id)

@@ -83,6 +83,8 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                 playerId,
                 messageId: file.id,
                 folderId,
+                fileSize: file.size,
+                logicalFileId: file.logical_file_id,
             });
             toast.success(`Opening in ${playerName}…`);
             onClose();
@@ -101,6 +103,8 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                 appId: app.id,
                 messageId: file.id,
                 folderId,
+                fileSize: file.size,
+                logicalFileId: file.logical_file_id,
             });
             toast.success(`Opening in ${app.name}…`);
             onClose();

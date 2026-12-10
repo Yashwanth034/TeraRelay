@@ -29,12 +29,14 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    STATUS_CLOUD_FILE_ACCESS_DENIED, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+    CloseHandle, ERROR_NOT_A_CLOUD_FILE, STATUS_CLOUD_FILE_ACCESS_DENIED,
+    STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_NOT_A_CLOUD_FILE, STATUS_SUCCESS,
 };
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
-    FindClose, FindFirstFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
 const HYDRATION_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -539,29 +541,66 @@ fn project_remote_tree(
     Ok(())
 }
 
-fn is_reparse_point(path: &Path) -> Result<bool, String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("Could not inspect Windows Drive item: {e}"))?;
-    Ok(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+fn is_not_a_cloud_file_error(code: u32) -> bool {
+    let win32_error = 0x8007_0000 | ERROR_NOT_A_CLOUD_FILE.0;
+    let status_error = STATUS_NOT_A_CLOUD_FILE.0 as u32;
+    code == win32_error || code == status_error || code == (status_error | 0x1000_0000)
 }
 
 fn is_cloud_placeholder(path: &Path) -> Result<bool, String> {
-    if !is_reparse_point(path)? {
-        return Ok(false);
-    }
+    let mut buffer = aligned_query_buffer(
+        size_of::<CF_PLACEHOLDER_STANDARD_INFO>() + MAX_PROVIDER_IDENTITY_BYTES,
+    )?;
+    let buffer_bytes = query_buffer_byte_len(&buffer)?;
+    let mut returned = 0u32;
     let path_wide = wide_path(path);
-    let mut find_data = WIN32_FIND_DATAW::default();
-    let find = unsafe { FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) }
-        .map_err(|e| format!("Could not inspect Windows reparse tag: {e}"))?;
-    let close_result = unsafe { FindClose(find) };
-    close_result.map_err(|e| format!("Could not close Windows reparse inspection: {e}"))?;
-    let state = unsafe {
-        CfGetPlaceholderStateFromAttributeTag(find_data.dwFileAttributes, find_data.dwReserved0)
-    };
-    if state == CF_PLACEHOLDER_STATE_INVALID {
-        return Err("Windows returned an invalid Cloud Files placeholder state".to_string());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
     }
-    Ok(state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER))
+    .map_err(|error| format!("Could not open Windows Drive item metadata: {error}"))?;
+
+    let result = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_STANDARD,
+            buffer.as_mut_ptr().cast(),
+            buffer_bytes,
+            Some(&mut returned),
+        )
+    };
+    unsafe { CloseHandle(handle) };
+
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let code = error.code().0 as u32;
+            if is_not_a_cloud_file_error(code) {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "Could not query Windows Cloud Files placeholder state: {error}"
+                ))
+            }
+        }
+    }
+}
+
+fn is_reparse_point(path: &Path) -> Result<bool, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not inspect Windows Drive item: {e}"))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(true);
+    }
+
+    is_cloud_placeholder(path)
 }
 
 #[derive(Debug)]
@@ -710,8 +749,12 @@ fn ingest_local_file(core: &DriveFsCore, root: &Path, path: &Path) -> Result<(),
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Ok(());
     }
-    let reparse = is_reparse_point(path)?;
-    if reparse && placeholder_state(path)?.is_some_and(|state| !state.locally_dirty) {
+    let cloud_placeholder = is_cloud_placeholder(path)?;
+    let reparse_attribute = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    if reparse_attribute && !cloud_placeholder {
+        return Ok(());
+    }
+    if cloud_placeholder && placeholder_state(path)?.is_some_and(|state| !state.locally_dirty) {
         return Ok(());
     }
 
@@ -762,7 +805,7 @@ fn ingest_local_file(core: &DriveFsCore, root: &Path, path: &Path) -> Result<(),
     }
 
     let final_item = core.lookup(&parent, &name).map_err(|e| e.to_string())?;
-    mark_local_item_in_sync(path, &final_item.id, reparse)
+    mark_local_item_in_sync(path, &final_item.id, cloud_placeholder)
 }
 
 fn mark_local_item_in_sync(
@@ -772,12 +815,16 @@ fn mark_local_item_in_sync(
 ) -> Result<(), String> {
     let identity = encode_provider_identity(id).map_err(|e| e.to_string())?;
     let path_wide = wide_path(path);
-    let handle =
-        unsafe { CfOpenFileWithOplock(PCWSTR(path_wide.as_ptr()), CF_OPEN_FILE_FLAG_WRITE_ACCESS) }
-            .map_err(|e| format!("Could not open local item for cloud conversion: {e}"))?;
     let is_directory = std::fs::metadata(path)
         .map_err(|e| format!("Could not inspect local item for cloud conversion: {e}"))?
         .is_dir();
+    let open_flags = if is_directory {
+        CF_OPEN_FILE_FLAG_WRITE_ACCESS
+    } else {
+        CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS
+    };
+    let handle = unsafe { CfOpenFileWithOplock(PCWSTR(path_wide.as_ptr()), open_flags) }
+        .map_err(|e| format!("Could not open local item for cloud conversion: {e}"))?;
     let update_flags = if is_directory {
         CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
     } else {
@@ -1881,6 +1928,39 @@ pub(crate) fn disconnect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfapi_non_placeholder_errors_are_distinguished_from_query_failures() {
+        assert!(is_not_a_cloud_file_error(0x8007_0178));
+        assert!(is_not_a_cloud_file_error(0xC000_CF07));
+        assert!(is_not_a_cloud_file_error(0xD000_CF07));
+        assert!(!is_not_a_cloud_file_error(0x8007_017C));
+        assert!(!is_not_a_cloud_file_error(0x8007_016B));
+    }
+
+    #[test]
+    fn cfapi_placeholder_detection_ignores_normal_files_and_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "terarelay-cfapi-detect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = root.join("ordinary-directory");
+        let file = root.join("ordinary-file.bin");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, b"ordinary data").unwrap();
+
+        assert!(!is_cloud_placeholder(&directory).unwrap());
+        assert!(!is_cloud_placeholder(&file).unwrap());
+        assert!(!is_reparse_point(&directory).unwrap());
+        assert!(!is_reparse_point(&file).unwrap());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn provider_guid_is_stable_and_nonzero() {

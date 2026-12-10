@@ -639,7 +639,13 @@ test('external video chooser sorts MPV first and hands the selected file to nati
     const mpv = h.button('MPV');
     await mpv.props.onClick();
     const open = h.calls.find(call => call.name === 'cmd_open_video_in_external_player');
-    assert.deepEqual(open.args, { playerId: 'mpv', messageId: 71, folderId: 42 });
+    assert.deepEqual(open.args, {
+      playerId: 'mpv',
+      messageId: 71,
+      folderId: 42,
+      fileSize: 1234,
+      logicalFileId: undefined,
+    });
     assert.equal(h.closed, 1, 'Successful native player handoff did not close the chooser');
     assert.ok(h.toasts.some(item => item.level === 'success'));
   } finally {

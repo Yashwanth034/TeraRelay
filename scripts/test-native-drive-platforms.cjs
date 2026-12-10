@@ -42,6 +42,9 @@ rejectText(core, 'NSFileProvider', 'portable Drive core must not depend on Apple
 
 const lib = read('app/src-tauri/src/lib.rs');
 requireText(lib, 'pub mod drive_fs_core;', 'Rust crate must register the shared Drive core module');
+requireText(lib, 'terarelay-windows-drive', 'Windows Drive mount must run off the UI thread so the window can open and VLC can hydrate files');
+const windowsMountAt = lib.indexOf('terarelay-windows-drive');
+requireText(lib.slice(windowsMountAt - 400, windowsMountAt + 200), '.spawn(move ||', 'Windows Drive mount must be a background thread');
 
 const mount = read('app/src-tauri/src/drive_mount.rs');
 requireText(

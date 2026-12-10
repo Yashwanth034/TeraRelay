@@ -59,9 +59,9 @@ The current public release is Linux x86_64:
 | Platform | Public release files | Notes |
 | --- | --- | --- |
 | **Linux x86_64** | deb, rpm, AppImage | Choose the format for your distribution |
-| **Windows x64** | Not yet public | Unsigned NSIS/MSI preview installers are built by manual Desktop CI for native testing only |
+| **Windows x64** | Not yet public | Unsigned per-user NSIS preview installers are built by manual Desktop CI for native testing only |
 
-Windows installers remain withheld from public releases until installation, Explorer Cloud Files behavior, real Telegram-account workflows, and uninstall/reinstall recovery have passed physical-device testing. macOS, Android, and iOS installers are also not currently distributed.
+Windows installers remain withheld from public releases until installation, real Telegram-account workflows, transfers, in-app folder operations, and uninstall/reinstall recovery have passed physical-device testing. Windows does not include the native Explorer Drive integration. macOS, Android, and iOS installers are also not currently distributed.
 
 **[Get the latest TeraRelay release from GitHub](https://github.com/Yashwanth034/TeraRelay/releases/latest)**
 
@@ -77,7 +77,7 @@ Release builds and automated tests have passed; this does **not** mean the app h
 4. Upload a document or folder. Large-file parts are handled automatically.
 5. Browse, organize, preview, or download items. A multipart download is reconstructed and verified for you.
 
-For other workflows, use **Remote Import** for supported URLs and **TeraRelay Drive** for desktop file-management integration.
+For other workflows, use **Remote Import** for supported URLs. Windows folder organization remains inside TeraRelay; it does not mount a TeraRelay Drive location in File Explorer.
 
 ## Features
 
@@ -88,7 +88,7 @@ For other workflows, use **Remote Import** for supported URLs and **TeraRelay Dr
 | **Library & sharing** | Personal Vault; logical channels with owner/member permissions and invite/join/leave flows; search, folders, rename, move, delete, and local desktop share links |
 | **Versions & media** | File Stacks / Versions, byte-verified duplicate detection, metadata, document/media previews, and playback with seeking support |
 | **Remote Import** | Supported direct URLs, media pages, galleries, and torrents; quality or file selection where available, multi-link queues, and resumable acquisition |
-| **TeraRelay Drive** | Desktop file-manager integration, storage organization, metadata-based browsing, and recovery/backup tools |
+| **TeraRelay Drive tools** | In-app storage organization, metadata-based browsing, and recovery/backup tools; native file-manager mounting is Linux-only |
 | **Device Continuity** | Reconcile Drive metadata across devices with conflict protection; it is not a replacement for separate device authentication |
 | **Desktop experience** | Neutral desktop themes, native scrolling, background/tray mode, saved login recovery, localization, and signed in-app update payloads |
 
@@ -96,7 +96,7 @@ For other workflows, use **Remote Import** for supported URLs and **TeraRelay Dr
 
 Beyond basic folders, the desktop app includes tools for organizing and checking Drive data: folder copy/mirror operations, collections and smart views, duplicate exploration, backup timelines, integrity checks, pending-write recovery, and diagnostic views. These are part of the current product—not a separate download.
 
-Native integration differs by OS. **Linux** supports TeraRelay Boost/MTProto and an optional TDLib/C++ fast-transfer engine; **Windows** uses TeraRelay Boost/MTProto and includes native Explorer Cloud Files integration. The optional TDLib/C++ engine is Linux x86_64-only. **macOS** File Provider distribution depends on Apple provisioning. See [platform and release notes](https://github.com/Yashwanth034/TeraRelay/releases/latest) for distribution limits.
+Native integration differs by OS. **Linux** supports TeraRelay Boost/MTProto, an optional TDLib/C++ fast-transfer engine, and the Linux Drive mount. **Windows** uses TeraRelay Boost/MTProto and does not mount a native Explorer Drive; files and folders are managed inside the app. The optional TDLib/C++ engine is Linux x86_64-only. **macOS** File Provider distribution depends on Apple provisioning. See [platform and release notes](https://github.com/Yashwanth034/TeraRelay/releases/latest) for distribution limits.
 
 ## What's improved in v0.2.6
 
@@ -160,7 +160,7 @@ cd ../..
 bash scripts/check-source.sh
 ```
 
-CI runs the Linux source/test suite and native Windows Rust tests. A manual Desktop CI run with source_only set to false builds Linux and Windows preview installers as short-lived workflow artifacts; these previews are not GitHub Releases, do not include release updater artifacts, and are not Authenticode-signed. The public release workflow remains Linux-only until Windows has passed native installation, real Telegram-account, Explorer Cloud Files, and uninstall/reinstall acceptance on a physical Windows device. Release builds enforce dependency audits and updater signing. Automated validation is not a substitute for testing every physical device. [See CI](https://github.com/Yashwanth034/TeraRelay/actions/workflows/ci.yml).
+CI runs the Linux source/test suite and native Windows Rust tests. A manual Desktop CI run with source_only set to false builds Linux and Windows preview installers as short-lived workflow artifacts; these previews are not GitHub Releases, do not include release updater artifacts, and are not Authenticode-signed. The public release workflow remains Linux-only until Windows has passed installation, real Telegram-account, transfer, in-app folder, and uninstall/reinstall acceptance on a physical Windows device. Windows Explorer Drive is intentionally disabled. Release builds enforce dependency audits and updater signing. Automated validation is not a substitute for testing every physical device. [See CI](https://github.com/Yashwanth034/TeraRelay/actions/workflows/ci.yml).
 
 ## Documentation and support
 

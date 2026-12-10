@@ -465,10 +465,6 @@ pub fn cmd_drive_folder_undo_apply(
             &inodes.into_iter().collect::<Vec<_>>(),
         );
     }
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Folder undo committed but Windows refresh unavailable: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Folder undo committed but macOS refresh unavailable: {e}");

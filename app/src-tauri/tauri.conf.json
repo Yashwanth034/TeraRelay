@@ -76,15 +76,7 @@
         "silent": true
       },
       "nsis": {
-        "installerHooks": "windows/nsis/explorer-drive.nsh"
-      },
-      "wix": {
-        "fragmentPaths": [
-          "windows/fragments/explorer-drive.wxs"
-        ],
-        "componentRefs": [
-          "TeraRelayExplorerNamespace"
-        ]
+        "installerHooks": "windows/nsis/legacy-drive-cleanup.nsh"
       }
     }
   }

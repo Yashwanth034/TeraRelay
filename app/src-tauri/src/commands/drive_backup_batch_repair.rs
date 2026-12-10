@@ -585,10 +585,6 @@ pub fn cmd_drive_backup_batch_repair_apply(
     if let Some(mount) = app.try_state::<crate::drive_mount::DriveMountState>() {
         mount.notify_namespace_changed(&changes, &ids);
     }
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Backup Batch Repair committed; Windows refresh failed: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(&app) {
         log::warn!("Backup Batch Repair committed; macOS refresh failed: {e}");

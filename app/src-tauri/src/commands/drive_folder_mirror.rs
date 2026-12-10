@@ -559,10 +559,6 @@ pub fn cmd_drive_folder_mirror_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&entries, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(err) = crate::drive_windows::refresh() {
-        log::warn!("Incremental Drive mirror committed but Windows refresh failed: {err}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(err) = crate::drive_provider_ipc::signal_changes(&app) {
         log::warn!("Incremental Drive mirror committed but macOS refresh failed: {err}");

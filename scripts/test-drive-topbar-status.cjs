@@ -78,6 +78,7 @@ function harness(initialStatus) {
   const stubs = {
     'react': fakeReact,
     '../../../driveMountStatus': statusExports,
+    '../../../utils': { isWindowsPlatform: false },
     '../../../channelViewSort': {
       CHANNEL_VIEW_SORTS: ['oldest', 'newest', 'az', 'za', 'yearAsc', 'yearDesc'],
       CHANNEL_VIEW_SORT_LABELS: {

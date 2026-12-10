@@ -2,9 +2,9 @@
 
 ## Supported Windows installer
 
-The supported Windows distribution format is the **per-user NSIS installer** (`*-setup.exe`). It uses the NSIS `currentUser` install mode and the matching per-user Explorer namespace registration/unregistration hooks.
+The supported Windows distribution format is the **per-user NSIS installer** (`*-setup.exe`). It uses the NSIS `currentUser` install mode. Its installer hook removes only the obsolete Explorer namespace registry entries left by older TeraRelay versions; it does not register a new Explorer Drive.
 
-The WiX MSI is deliberately excluded from Windows preview and public release builds. The current Tauri WiX configuration does not expose a supported per-user install-scope setting, while TeraRelay's Explorer namespace and Cloud Files root are registered under `HKCU` and `%USERPROFILE%`. A machine-scoped MSI can therefore register Explorer state for the elevated installer account instead of the account that uses TeraRelay. Do not re-enable MSI distribution until a per-user WiX template and install/upgrade/uninstall tests are implemented. See the [Tauri WiX configuration](https://v2.tauri.app/reference/config/#wixconfig) and the [Tauri per-user MSI scope issue](https://github.com/tauri-apps/tauri/issues/13792).
+The WiX MSI remains excluded from Windows preview and public release builds. The current preview is NSIS-only; no Windows Explorer Drive registration is shipped.
 
 ## Internal Windows preview
 
@@ -37,8 +37,8 @@ For non-Store distribution, publish repeated releases with the same trusted sign
 
 ## Native acceptance gate
 
-Do not set `WINDOWS_RELEASE_ACCEPTED=true` until `WINDOWS_RELEASE_TEST_PLAN.md` has passed on the actual supported Windows laptop, including Telegram login/session restore, upload/download integrity, external player launching, Remote Import helpers, Explorer Cloud Files hydration and edits, offline reconciliation, upgrades, and uninstall/reinstall cleanup. Windows-host CI compilation and installer signing do not replace those OS-level tests.
+Do not set `WINDOWS_RELEASE_ACCEPTED=true` until `WINDOWS_RELEASE_TEST_PLAN.md` has passed on the actual supported Windows laptop, including Telegram login/session restore, upload/download integrity, external player launching, Remote Import helpers, in-app folder operations, absence of the retired Explorer Drive UI, upgrades, and uninstall/reinstall cleanup. Windows-host CI compilation and installer signing do not replace those OS-level tests.
 
-## Uninstall and local placeholder behaviour
+## Legacy Explorer Drive data preservation
 
-Windows Cloud Files unregister semantics are important: fully hydrated placeholders are reverted to ordinary local files, while dehydrated placeholders are removed from the local machine when the sync root is unregistered. This does not delete the Telegram-backed remote files; they are projected again when TeraRelay is reinstalled and signed in. The uninstaller must still refuse to detach a sync root it does not own or one that remains connected. Validate this with disposable files on the Windows acceptance machine before setting the public-release acceptance gate.
+The Windows Explorer Drive integration is retired. New builds do not connect to, project, or reconcile the old Cloud Files sync root, and the installer removes only the old Explorer namespace registry entries. It deliberately does **not** call `CfUnregisterSyncRoot` or delete `%USERPROFILE%/TeraRelay Drive`: Microsoft documents that unregistering can permanently remove dehydrated placeholders that may contain the only local copy of offline-only bytes. Existing users must keep that legacy folder untouched and manually copy out any files they need before considering separate cleanup. Normal in-app Telegram folders and metadata continue to work independently.

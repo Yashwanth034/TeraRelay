@@ -1492,15 +1492,13 @@ impl DriveMountState {
     }
 
     fn status(&self) -> DriveMountStatus {
-        let desktop = cfg!(any(
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "macos"
-        ));
+        // The native Explorer Drive is disabled on Windows. Linux FUSE and
+        // macOS File Provider remain supported independently.
+        let desktop = cfg!(any(target_os = "linux", target_os = "macos"));
         let provider_kind = if cfg!(target_os = "linux") {
             "fuse"
         } else if cfg!(target_os = "windows") {
-            "windows-cloud-files"
+            "unsupported"
         } else if cfg!(target_os = "macos") {
             "macos-file-provider"
         } else {
@@ -13168,42 +13166,14 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_mount(
-    app_handle: AppHandle,
+    _app_handle: AppHandle,
     state: State<'_, DriveMountState>,
-    db_pool: State<'_, DbConnection>,
-    telegram_state: State<'_, crate::commands::TelegramState>,
+    _db_pool: State<'_, DbConnection>,
+    _telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveMountStatus, String> {
-    if state.inner.mounting.swap(true, Ordering::SeqCst) {
-        return Ok(state.status());
-    }
-    // Cloud Files projection of the whole library takes long enough to make
-    // the window white and "Not Responding" when it runs on the UI thread.
-    // VLC then cannot hydrate a file opened from the Drive. Finish on a
-    // background thread and return the in-progress status immediately.
-    let mount_state = state.inner().clone();
-    let db_pool = db_pool.inner().clone();
-    let telegram_state = telegram_state.inner().clone();
-    let app_handle = app_handle.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("terarelay-windows-drive".to_string())
-        .spawn(move || {
-            match crate::drive_windows::connect(
-                &app_handle,
-                &mount_state,
-                &db_pool,
-                &telegram_state,
-            ) {
-                Ok(root) => mount_state.mark_provider_connected(Some(root)),
-                Err(error) => {
-                    log::error!("TeraRelay Drive mount failed: {}", error);
-                    mount_state.inner.mounting.store(false, Ordering::SeqCst);
-                }
-            }
-        })
-    {
-        state.inner.mounting.store(false, Ordering::SeqCst);
-        return Err(format!("Could not start the Windows Drive: {error}"));
-    }
+    // Windows Explorer Drive is disabled. Do not connect, reconcile, or
+    // unregister an existing sync root here: unregistration can delete
+    // dehydrated placeholders that still contain the user's only local entry.
     Ok(state.status())
 }
 
@@ -13215,6 +13185,8 @@ pub fn cmd_drive_recover_pending(
     db_pool: State<'_, DbConnection>,
     telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveRecoveryResult, String> {
+    // Pending writes belong to the in-app Telegram-backed folder model, not
+    // the retired Windows Explorer projection. Keep recovery enabled.
     let summary = build_drive_fs_core(
         &app_handle,
         state.inner(),
@@ -13222,8 +13194,8 @@ pub fn cmd_drive_recover_pending(
         telegram_state.inner(),
     )?
     .recover_pending()
-    .map_err(|e| e.to_string())?;
-    crate::drive_windows::refresh()?;
+    .map_err(|error| error.to_string())?;
+
     Ok(DriveRecoveryResult {
         recovered: summary.recovered,
         remaining: summary.remaining,
@@ -13234,8 +13206,6 @@ pub fn cmd_drive_recover_pending(
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMountStatus, String> {
-    crate::drive_windows::disconnect();
-    state.mark_provider_disconnected();
     Ok(state.status())
 }
 
@@ -13327,10 +13297,7 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 pub use desktop::unmount_best_effort;
 
 #[cfg(target_os = "windows")]
-pub fn unmount_best_effort(state: &DriveMountState) {
-    crate::drive_windows::disconnect();
-    state.mark_provider_disconnected();
-}
+pub fn unmount_best_effort(_state: &DriveMountState) {}
 
 #[cfg(target_os = "macos")]
 pub fn unmount_best_effort(state: &DriveMountState) {

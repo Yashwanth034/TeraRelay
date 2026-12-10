@@ -167,7 +167,7 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
         if (!isOpen) return;
         try {
             const os = operatingSystemType();
-            if (os !== 'linux' && os !== 'windows') return;
+            if (os !== 'linux') return;
         } catch {
             return;
         }
@@ -223,10 +223,7 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
             const enabled = await invoke<boolean>('cmd_desktop_autostart_set', { enabled: !linuxAutostartEnabled });
             setLinuxAutostartEnabled(enabled);
             setLinuxAutostartError(null);
-            const signedIn =
-                operatingSystemType() === 'windows'
-                    ? 'TeraRelay Drive will start after you sign in to Windows.'
-                    : 'TeraRelay Drive will start after Linux sign-in.';
+            const signedIn = 'TeraRelay Drive will start after Linux sign-in.';
             toast.success(enabled ? signedIn : 'TeraRelay Drive login startup disabled.');
         } catch (error) {
             setLinuxAutostartError(String(error));
@@ -1415,9 +1412,7 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
                                         <div className="min-w-0">
                                             <p className="text-sm text-telegram-text font-medium">Start TeraRelay Drive when I sign in</p>
                                             <p className="text-xs text-telegram-subtext">
-                                                {operatingSystemType() === 'windows'
-                                                    ? 'Starts hidden in the tray after you sign in to Windows. Closing the window keeps Drive mounted; Quit TeraRelay unmounts it. Open TeraRelay normally to return.'
-                                                    : 'Starts hidden in the tray after Linux login. Closing the window keeps Drive mounted; Quit TeraRelay unmounts it. Open TeraRelay normally to return.'}
+                                                Starts hidden in the tray after Linux login. Closing the window keeps Drive mounted; Quit TeraRelay unmounts it. Open TeraRelay normally to return.
                                             </p>
                                             {linuxAutostartError && (
                                                 <p className="mt-1 text-xs text-red-400" role="alert">

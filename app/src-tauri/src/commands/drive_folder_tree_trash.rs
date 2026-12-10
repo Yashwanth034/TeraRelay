@@ -964,10 +964,6 @@ fn notify(app: &AppHandle, changed: &Changed, inodes: &Inodes) {
     if let Some(mount) = app.try_state::<crate::drive_mount::DriveMountState>() {
         mount.notify_namespace_changed(changed, inodes);
     }
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Recursive Tree Trash committed; Explorer refresh failed: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(app) {
         log::warn!("Recursive Tree Trash committed; Finder refresh failed: {e}");

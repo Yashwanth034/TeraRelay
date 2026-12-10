@@ -305,10 +305,6 @@ pub fn cmd_drive_bulk_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = &delta;
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Could not refresh Windows Drive after bulk organization: {error}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Could not signal macOS Drive after bulk organization: {error}");
@@ -424,10 +420,6 @@ pub fn cmd_drive_bulk_undo(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = &delta;
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Could not refresh Windows Drive after batch undo: {error}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Could not signal macOS Drive after batch undo: {error}");

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { isWindowsPlatform } from '../utils';
 import { validateNativeDriveMountStatus } from '../driveMountStatus';
 import {
   classifyDeviceContinuity,
@@ -50,7 +51,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
   const initialSnapshotRef = useRef<DriveSnapshotLike | null>(null);
   const startupCryptoCheckPendingRef = useRef(true);
   const shouldDetachNativeDriveRef = useRef(false);
-  shouldDetachNativeDriveRef.current = authResolved && !authenticated && !isMobile;
+  shouldDetachNativeDriveRef.current = authResolved && !authenticated && !isMobile && !isWindowsPlatform;
 
   const markDriveUnlocked = useCallback(() => {
     startupCryptoCheckPendingRef.current = false;
@@ -59,7 +60,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
   // Provider recovery must not wait for Telegram metadata sync to finish.
   useEffect(() => {
-    if (!authenticated || isMobile) return;
+    if (!authenticated || isMobile || isWindowsPlatform) return;
     let disposed = false;
     let inFlight = false;
     let pendingRecoveryTicks = 0;
@@ -159,7 +160,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
       // Native Drive is owned by the native application lifecycle, not by the
       // WebView. Only a resolved signed-out state should detach it; transient
       // loading/WebView reload must leave the provider alive.
-      if (authResolved && !isMobile) {
+      if (authResolved && !isMobile && !isWindowsPlatform) {
         void invoke('cmd_drive_unmount').catch(() => {});
       }
       return;

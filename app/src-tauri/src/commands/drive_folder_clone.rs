@@ -428,10 +428,6 @@ pub fn cmd_drive_folder_clone_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&entries, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Drive clone committed but Windows refresh was unavailable: {error}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Drive clone committed but macOS refresh was unavailable: {error}");

@@ -333,10 +333,6 @@ pub fn cmd_drive_folder_blueprint_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&entries, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(err) = crate::drive_windows::refresh() {
-        log::warn!("Folder blueprint committed, Windows refresh unavailable: {err}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(err) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Folder blueprint committed, macOS refresh unavailable: {err}");

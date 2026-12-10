@@ -522,10 +522,6 @@ pub fn cmd_drive_complete_copy_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&namespace, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Completed tree copy committed but Windows refresh unavailable: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(&app) {
         log::warn!("Completed tree copy committed but macOS refresh unavailable: {e}");

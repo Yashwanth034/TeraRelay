@@ -322,10 +322,6 @@ pub fn cmd_drive_folder_apply(
             &inodes.into_iter().collect::<Vec<_>>(),
         );
     }
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Folder batch committed, but Windows refresh failed: {error}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(&app_handle) {
         log::warn!("Folder batch committed, but macOS refresh failed: {error}");

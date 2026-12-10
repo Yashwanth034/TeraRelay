@@ -23,6 +23,7 @@ import { open } from '@tauri-apps/plugin-shell';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { toast } from 'sonner';
 import { useEffect, useRef, useState } from 'react';
+import { isWindowsPlatform } from '../../../utils';
 import { CHANNEL_VIEW_SORTS, CHANNEL_VIEW_SORT_LABELS, type ChannelViewSort } from '../../../channelViewSort';
 import { validateNativeDriveMountStatus, type NativeDriveMountStatus } from '../../../driveMountStatus';
 import { validateDriveSyncResult, validateDriveSnapshot } from '../../../deviceContinuity';
@@ -114,6 +115,7 @@ export function TopBar({
     const driveStatusEpochRef = useRef(0);
 
     useEffect(() => {
+        if (isWindowsPlatform) return;
         ++driveMountLifecycleRef.current;
         let disposed = false;
         let inFlight = false;
@@ -360,7 +362,7 @@ export function TopBar({
             setDriveStatus(status);
             setDriveStatusError(false);
             verified = true;
-            const allowedProviderKinds = ['fuse', 'windows-cloud-files', 'macos-file-provider', 'unsupported'];
+            const allowedProviderKinds = ['fuse', 'macos-file-provider', 'unsupported'];
             const provider = status.provider_kind && allowedProviderKinds.includes(status.provider_kind)
                 ? status.provider_kind : 'unrecognized';
             report = ['TeraRelay Drive diagnostics', 'status: verified',
@@ -635,6 +637,8 @@ export function TopBar({
             )}
 
             <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
+                {!isWindowsPlatform && (
+                    <>
                 {mountedDrivePath && !driveStatusError ? (
                     <button
                         type="button"
@@ -712,6 +716,8 @@ export function TopBar({
                     >
                         <RefreshCw className={`w-4 h-4 ${driveSyncBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
                     </button>
+                )}
+                    </>
                 )}
                 {settings.proxyEnabled && settings.proxyLiveStateEnabled && (
                     <PremiumBadge

@@ -8881,11 +8881,6 @@ fn notify_native_drive_metadata_changed(
     #[cfg(not(target_os = "linux"))]
     let _ = (before, after);
 
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Could not refresh Windows TeraRelay Drive after metadata sync: {error}");
-    }
-
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(_app_handle) {
         log::warn!("Could not signal macOS TeraRelay Drive after metadata sync: {error}");

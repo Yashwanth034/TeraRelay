@@ -436,10 +436,6 @@ pub fn cmd_drive_batch_restore_apply(
             .map_err(|_| "Drive database unavailable".to_string())?;
         apply(&conn, &request)?
     };
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Batch restore committed, Windows provider refresh pending: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(&_app) {
         log::warn!("Batch restore committed, macOS provider refresh pending: {e}");

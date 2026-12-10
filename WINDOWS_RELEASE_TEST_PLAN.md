@@ -4,7 +4,7 @@ This checklist is for the unsigned, per-user NSIS Windows preview installer gene
 
 ## Before installation
 
-- Use a supported, fully patched 64-bit Windows 10/11 laptop with an internet connection. The Cloud Files sync-root APIs require Windows 10 version 1709 or later.
+- Use a supported, fully patched 64-bit Windows 10/11 laptop with an internet connection and current WebView2 runtime.
 - Download the terarelay-windows-x64-preview workflow artifact and extract it.
 - Install the NSIS *-setup.exe only. Windows MSI distribution is disabled until a correct per-user WiX package is implemented and verified.
 - The preview is intentionally unsigned and has no release updater artifacts. Windows SmartScreen/Smart App Control may show an unknown-publisher warning. Do not mistake this preview for the signed public release, and do not disable Windows security.
@@ -37,36 +37,32 @@ Use disposable test files and a test channel where possible.
 
 **Platform note:** Windows currently uses TeraRelay Boost/MTProto for transfers. The optional TDLib/C++ engine is Linux x86_64-only and should not be expected in the Windows transfer chooser.
 
-## TeraRelay Drive / Explorer — critical Windows acceptance
+## Windows folders and legacy Explorer Drive retirement
 
-The Windows Cloud Files provider is native Windows integration. Static tests and CI compilation are not enough; verify on the actual laptop.
+Windows no longer mounts TeraRelay Drive in File Explorer. Validate the in-app folder system instead.
 
-- Confirm %USERPROFILE%/TeraRelay Drive appears and is registered under TeraRelay in File Explorer.
-- Browse folders and files; open a placeholder and confirm its contents hydrate and open correctly.
-- Close files and allow dehydration where supported; confirm files remain listed and can be hydrated again.
-- Create, rename, move, copy and delete files/folders from both TeraRelay and File Explorer.
-- Test nested folders, empty folders and long filenames.
-- Edit a hydrated file locally; confirm the change is imported safely and not overwritten by an older remote copy.
-- Disconnect the network, make a small offline rename/edit, reconnect, and verify reconciliation. Conflicts must be reported rather than silently overwriting either side.
-- Restart TeraRelay and Windows; confirm the sync root reconnects and the namespace remains consistent.
-- Confirm files outside the TeraRelay Drive root are never touched by sync or cleanup.
-- Before uninstalling, understand the Windows Cloud Files contract: unregistering the sync root converts fully hydrated placeholders back to ordinary local files, but Windows permanently removes dehydrated placeholders from the local machine. Their Telegram-backed remote files are not deleted and will be projected again after reinstall/login. Test this only with disposable data and verify remote files remain available.
-- Confirm the uninstaller unregisters only the TeraRelay-owned sync root and Explorer registry entries. It must not remove the Telegram session or unrelated files.
-- Confirm all TeraRelay-owned Explorer namespace keys are under the installing user's `HKCU`, not another account or `HKLM`.
+- Confirm no TeraRelay Drive badge, mount/retry controls, or TeraRelay Explorer navigation entry is shown.
+- Confirm a new build does not create `%USERPROFILE%/TeraRelay Drive` or connect a Cloud Files provider.
+- In TeraRelay's own Files view, create nested folders, upload folders, rename and move files, and verify each item remains in its intended parent folder.
+- Switch between channels and folders, close/reopen TeraRelay, and verify the same hierarchy and file counts remain visible.
+- Test empty folders, long names, duplicate names, folder uploads, copy/mirror/restore actions, and owner/member permissions using disposable channel data.
+- Confirm upload/download, poster metadata, file versions and normal Telegram-backed folder metadata still work without a native Windows mount.
+- If `%USERPROFILE%/TeraRelay Drive` exists from an older version, do not delete it, unregister it, or run cleanup scripts against it. Preserve the directory for manual review and copy out any locally needed data before any separate cleanup decision.
+- Confirm the new installer removes only the obsolete Explorer namespace registry entries under the current user's `HKCU`; it must not alter the legacy folder contents, Telegram session, or unrelated files.
 
-Do not use valuable files for these tests. Stop and preserve test data if the app reports a sync-root ownership conflict or an ambiguous offline change.
+The old Cloud Files sync root may remain registered on an upgraded machine to avoid deleting dehydrated local placeholders. New TeraRelay builds do not connect to or reconcile it. No hydration, dehydration, or offline Explorer reconciliation is expected.
 
 ## Upgrade and uninstall
 
-- Install the preview, sign in, and confirm Drive registration.
-- Install a newer preview over it; verify the existing session and Drive data remain intact.
-- Uninstall and confirm the TeraRelay sync root is detached safely.
-- Reinstall and sign in again. Verify no stale Explorer namespace entry or orphaned sync root remains.
+- Install the preview, sign in, and confirm no native Explorer Drive is created.
+- Install a newer preview over it; verify the existing session and in-app folder hierarchy remain intact.
+- Uninstall and confirm the legacy Explorer namespace entry is removed while the legacy `%USERPROFILE%/TeraRelay Drive` contents are left untouched.
+- Reinstall and sign in again. Verify the saved Telegram session behavior and normal in-app folders.
 - The preview updater is disabled, so do not expect in-app update testing.
 - Repeat signed release installer checks after the Windows code-signing certificate has been configured; confirm Windows shows the expected verified publisher and the signatures remain valid after downloading the installer.
 
 ## Windows release acceptance criteria
 
-Windows is ready for public release only after installer installation, saved-session restoration, transfers and file integrity, Explorer Cloud Files operations, Remote Import helper execution, Authenticode publisher/timestamp verification, and upgrade/uninstall/reinstall pass without data loss or stale registration. Any failure in Drive registration, hydration, offline reconciliation, signature verification, or uninstaller cleanup blocks public Windows distribution. Only then may the repository variable `WINDOWS_RELEASE_ACCEPTED` be set to `true`.
+Windows is ready for public release only after installer installation, saved-session restoration, transfers and file integrity, normal in-app folder operations, Remote Import helper execution, Authenticode publisher/timestamp verification, and upgrade/uninstall/reinstall pass without data loss. Confirm that no native Explorer Drive UI or provider is shipped and that legacy placeholder data is left untouched. Only then may the repository variable `WINDOWS_RELEASE_ACCEPTED` be set to `true`.
 
 Record Windows version/build, CPU architecture, installer type, test result, and sanitized error text. Do not include phone numbers, API hashes, OTPs, 2-step passwords, session databases, or private filenames.

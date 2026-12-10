@@ -100,8 +100,7 @@ pub mod drive_provider_ipc;
 mod drive_restore;
 pub mod drive_storage;
 pub mod drive_stream;
-#[cfg(target_os = "windows")]
-pub mod drive_windows;
+
 pub mod fmp4_remux;
 pub mod mp4_utils;
 pub mod server;
@@ -622,12 +621,9 @@ pub fn run() {
             })?;
             app.manage(drive_state);
 
-            // A filesystem must not depend on the React/WebView lifecycle. Mount
-            // it from the native application lifecycle so Nemo/other programs
-            // can see TeraRelay Drive even while the WebView is reloading. The
-            // existing local metadata remains useful while Telegram reconnects.
-            // The Windows command returns immediately and mounts on its own thread.
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            // Linux FUSE and macOS File Provider are owned by the native
+            // application lifecycle. Windows Explorer Drive is retired.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 match drive_mount::cmd_drive_mount(
                     app.handle().clone(),

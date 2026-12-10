@@ -109,7 +109,7 @@ requireText(windowsProvider, 'CF_IN_SYNC_STATE_IN_SYNC', 'Windows dirty detectio
 requireText(windowsProvider, 'locally_dirty', 'Windows placeholder reconciliation must use explicit dirty state');
 requireText(windowsProvider, 'Primary: CF_POPULATION_POLICY_ALWAYS_FULL', 'preprojected Windows namespace must not request unimplemented FETCH_PLACEHOLDERS callbacks');
 requireText(windowsProvider, 'CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT', 'Windows sync root must be marked fully populated');
-requireText(windowsProvider, 'CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION', 'projected Windows directories must be marked fully populated');
+requireText(windowsProvider, 'CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION', 'projected Windows directories must be marked fully populated after their children exist');
 requireText(windowsProvider, 'CF_SYNC_ROOT_INFO_STANDARD', 'existing Windows sync-root ownership must be inspected before update');
 requireText(windowsProvider, 'aligned_query_buffer', 'CfAPI variable-size query structs must use aligned storage');
 rejectText(windowsProvider, 'vec![0u8; size_of::<CF_SYNC_ROOT_STANDARD_INFO>()', 'sync-root info must not cast byte-aligned storage to a C struct');
@@ -121,7 +121,7 @@ assert.ok(registerStart >= 0 && registerEnd > registerStart, 'Windows register_s
 const registerBody = windowsProvider.slice(registerStart, registerEnd);
 requireText(registerBody, 'metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0', 'Windows sync root must reject junctions and other reparse-point roots');
 requireText(windowsProvider, 'core.abort_write(&write_item.id)', 'Windows local import failures must roll back pending writes');
-requireText(windowsProvider, 'walk_local(core, root, &path, depth + 1)?;', 'Windows reconnect scan must recurse through every Drive directory to recover nested offline edits');
+requireText(windowsProvider, 'walk_local(core, mount_state, root, &path, depth + 1)?;', 'Windows reconnect scan must recurse through every Drive directory to recover nested offline edits');
 rejectText(windowsProvider, 'if !was_placeholder {', 'Windows reconnect scan must not skip nested offline edits merely because their parent is already a placeholder');
 rejectText(windowsProvider, 'CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION', 'Windows provider must allow its local-edit importer to hydrate untouched ranges of edited placeholders');
 requireText(windowsProvider, 'provider_range_covers', 'Windows cancellation must distinguish partial from full fetch cancellation');
@@ -135,7 +135,7 @@ const callbackFailureBody = windowsProvider.slice(callbackFailureStart, callback
 requireText(callbackFailureBody, 'info.FileSize', 'Windows hydration failure acknowledgement must derive a safe range from CfAPI callback metadata');
 requireText(callbackFailureBody, 'align_provider_read_range', 'Windows hydration failure acknowledgement must use the same 4 KiB alignment rules as success');
 requireText(windowsProvider, 'let failure_range = callback_failure_range(', 'Windows fetch callback must prepare failure completion before Drive identity lookup');
-requireText(windowsProvider, '.read_snapshot_versioned(&id, &metadata, offset, take)', 'Windows multi-chunk hydration must pin the original backing-content and pending-write metadata snapshot');
+requireText(windowsProvider, '.read_snapshot_versioned(&id, &metadata, offset, prefetch)', 'Windows multi-chunk hydration must pin the original backing-content and pending-write metadata snapshot');
 requireText(windowsProvider, 'VolumeDosName', 'Windows rename callback must normalize CfAPI volume-relative target paths');
 requireText(windowsProvider, 'windows_volume_target_path', 'Windows rename callback must convert volume-relative targets before Drive path resolution');
 requireText(core, 'pub fn windows_volume_target_path(', 'portable tests must cover CfAPI rename target normalization');

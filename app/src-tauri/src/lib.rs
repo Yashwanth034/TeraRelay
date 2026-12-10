@@ -83,12 +83,12 @@ use tokio::sync::Mutex;
 pub mod api_routes;
 pub mod db;
 mod download_output;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 mod drive_bulk_export;
 pub mod drive_crypto;
 pub mod drive_fs_core;
 mod drive_health;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 mod drive_integrity_ledger;
 mod drive_lookup;
 pub mod drive_mount;
@@ -916,19 +916,19 @@ pub fn run() {
             drive_pending_rescue::cmd_drive_rescue_candidates,
             drive_pending_rescue::cmd_drive_rescue_export,
             drive_pending_rescue::cmd_drive_rescue_restore,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_bulk_export::cmd_drive_bulk_export_start,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_bulk_export::cmd_drive_bulk_export_status,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_bulk_export::cmd_drive_bulk_export_cancel,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_integrity_ledger::cmd_drive_integrity_ledger_info,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_integrity_ledger::cmd_drive_integrity_ledger_status,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_integrity_ledger::cmd_drive_integrity_ledger_start,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             drive_integrity_ledger::cmd_drive_integrity_ledger_cancel,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_mount::safe_mode::cmd_drive_safe_mount_status,

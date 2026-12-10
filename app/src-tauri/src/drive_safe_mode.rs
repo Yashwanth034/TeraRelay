@@ -20,7 +20,7 @@ pub(super) fn writable_open(flags: i32) -> bool {
         || flags & (libc::O_TRUNC | libc::O_APPEND | libc::O_CREAT) != 0
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn mutation_errno(read_only: bool) -> Result<(), i32> {
     if read_only {
         Err(libc::EROFS)
@@ -59,7 +59,7 @@ pub fn cmd_drive_safe_mount_set(
     cmd_drive_safe_mount_status(mount)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

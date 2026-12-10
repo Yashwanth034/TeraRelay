@@ -115,7 +115,7 @@ export function DriveBulkExport({active}:{active:boolean}){
     }catch(cause){setError('Cancellation outcome uncertain: '+String(cause));}
     finally{operation.current=false;setBusy(false);}
   };
-  let supported=false;try{const os=osType();supported=os==='linux'||os==='windows';}catch{/* Desktop Drive only. */}
+  let supported=false;try{supported=osType()==='linux';}catch{/* Linux-only native path. */}
   if(!supported)return null;
   const visible=(files??[]).filter(file=>file.path.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).slice(0,100);
   return <section className="tr-setting-row space-y-3 p-3" aria-label="Drive verified bulk ZIP export">
@@ -132,9 +132,9 @@ export function DriveBulkExport({active}:{active:boolean}){
     {expanded&&<div className="space-y-3 border-t border-telegram-border pt-3">
       <p className="text-xs text-telegram-subtext">
         ZIP files contain <strong>plaintext</strong>, not encrypted Drive blocks. Choose a private destination outside the Drive mount.
-        Files require the Drive to be mounted, unlocked Drive keys where applicable, and network access if not already cached.
+        Files require an active Linux mount, unlocked Drive keys where applicable, and network access if not already cached.
         Only complete files are included; pending replacements are rejected. The mounted Drive reader performs its normal block integrity checks. Every ZIP member is SHA-256 checked by reading the completed local archive back before publication.
-        This tool does not upload, delete or change cloud files.
+        This tool does not upload, delete or change cloud files. It does not prove native behavior on Windows or macOS.
       </p>
       <button type="button" className={ctl} disabled={busy||live||!active} onClick={()=>void load()}>
         <RefreshCw className="mr-1 inline h-3.5 w-3.5" aria-hidden="true"/> Refresh completed files

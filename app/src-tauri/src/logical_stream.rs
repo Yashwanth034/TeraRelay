@@ -86,7 +86,7 @@ fn enable_sparse_playback_cache(file: &std::fs::File) -> std::io::Result<()> {
     let mut returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
-            file.as_raw_handle() as *mut std::ffi::c_void,
+            file.as_raw_handle(),
             FSCTL_SET_SPARSE,
             std::ptr::null(),
             0,

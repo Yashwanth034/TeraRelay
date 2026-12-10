@@ -64,8 +64,10 @@ fn update_entry(path: &Path, enabled: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 const WINDOWS_AUTOSTART_MARKER: &str = "rem TeraRelay-Managed-Autostart";
 
+#[cfg(any(target_os = "windows", test))]
 pub fn windows_autostart_script(executable: &std::path::Path) -> Result<String, String> {
     let exe = executable
         .to_str()

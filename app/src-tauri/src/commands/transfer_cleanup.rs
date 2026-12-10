@@ -29,7 +29,8 @@ pub fn path_identity_variants(destination: &str) -> Vec<String> {
     }
     let path = Path::new(destination);
     if let (Some(parent), Some(name)) = (
-        path.parent().filter(|parent| !parent.as_os_str().is_empty()),
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty()),
         path.file_name(),
     ) {
         if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
@@ -321,7 +322,9 @@ mod tests {
         let stored = r"\\?\C:\Users\yash\Videos\Movie.mkv";
         let variants = path_identity_variants(plain);
         assert!(variants.iter().any(|value| value == stored));
-        assert!(path_identity_variants(stored).iter().any(|value| value == plain));
+        assert!(path_identity_variants(stored)
+            .iter()
+            .any(|value| value == plain));
 
         let root = temp_dir("verbatim-match");
         let hash = transfer_partial_prefix(stored, "transfer-a");

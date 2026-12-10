@@ -9,9 +9,8 @@ use crate::drive_fs_core::{
     align_provider_read_range, decode_provider_identity, encode_provider_identity,
     plan_offline_projection_recovery, provider_range_covers, validate_windows_path_component,
     windows_explorer_name, windows_symlink_stays_in_drive, windows_volume_target_path, DriveFsCore,
-    DriveFsError, DriveLocalProjectionRecord, DriveNodeId,
-    DriveNodeKind, DriveNodeMetadata, DriveOfflineProjectionAction, DriveProjectionRecord,
-    MAX_PROVIDER_IDENTITY_BYTES,
+    DriveFsError, DriveLocalProjectionRecord, DriveNodeId, DriveNodeKind, DriveNodeMetadata,
+    DriveOfflineProjectionAction, DriveProjectionRecord, MAX_PROVIDER_IDENTITY_BYTES,
 };
 use crate::drive_mount::{build_drive_fs_core, DriveMountState};
 
@@ -499,18 +498,20 @@ fn create_placeholder(parent: &Path, item: &DriveNodeMetadata) -> Result<bool, S
 
 fn set_directory_population(path: &Path, allow_children: bool) -> Result<(), String> {
     let path_wide = wide_path(path);
-    let handle = unsafe {
-        CfOpenFileWithOplock(PCWSTR(path_wide.as_ptr()), CF_OPEN_FILE_FLAG_WRITE_ACCESS)
-    }
-    .map_err(|error| format!("Could not open Windows Drive directory {}: {error}", path.display()))?;
+    let handle =
+        unsafe { CfOpenFileWithOplock(PCWSTR(path_wide.as_ptr()), CF_OPEN_FILE_FLAG_WRITE_ACCESS) }
+            .map_err(|error| {
+                format!(
+                    "Could not open Windows Drive directory {}: {error}",
+                    path.display()
+                )
+            })?;
     let flags = if allow_children {
         CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION
     } else {
         CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
     };
-    let result = unsafe {
-        CfUpdatePlaceholder(handle, None, None, 0, None, flags, None, None)
-    };
+    let result = unsafe { CfUpdatePlaceholder(handle, None, None, 0, None, flags, None, None) };
     unsafe { CfCloseHandle(handle) };
     result.map_err(|error| {
         format!(
@@ -619,14 +620,8 @@ fn project_remote_tree(
             // Open the directory for new children before creating them. An
             // earlier mount may already have sealed it while it was empty.
             set_directory_population(&child, true)?;
-            let projected = project_remote_tree(
-                core,
-                db_pool,
-                &item.id,
-                &child,
-                depth + 1,
-                projected_items,
-            );
+            let projected =
+                project_remote_tree(core, db_pool, &item.id, &child, depth + 1, projected_items);
             let sealed = set_directory_population(&child, false);
             projected?;
             sealed?;
@@ -1701,7 +1696,13 @@ fn store_hydration(
         *total = 0;
     }
     *total = total.saturating_add(bytes.len());
-    cache.insert(id.clone(), HydrationWindow { start: offset, bytes });
+    cache.insert(
+        id.clone(),
+        HydrationWindow {
+            start: offset,
+            bytes,
+        },
+    );
 }
 
 fn hydrate_request(

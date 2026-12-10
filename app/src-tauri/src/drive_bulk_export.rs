@@ -289,9 +289,8 @@ fn open_beneath(root: &Path, names: &[String]) -> Result<File, String> {
             return Err("Unsafe Drive file path component".into());
         }
         current.push(part);
-        let meta = fs::symlink_metadata(&current).map_err(|error| {
-            format!("Could not safely open selected Drive file: {error}")
-        })?;
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|error| format!("Could not safely open selected Drive file: {error}"))?;
         if meta.file_type().is_symlink() {
             return Err("A selected Drive path changed into a non-file or symbolic link".into());
         }
@@ -300,7 +299,8 @@ fn open_beneath(root: &Path, names: &[String]) -> Result<File, String> {
             return Err("A selected Drive path changed into a non-file or symbolic link".into());
         }
     }
-    File::open(&current).map_err(|error| format!("Could not safely open selected Drive file: {error}"))
+    File::open(&current)
+        .map_err(|error| format!("Could not safely open selected Drive file: {error}"))
 }
 
 struct Uncommitted(Vec<PathBuf>);

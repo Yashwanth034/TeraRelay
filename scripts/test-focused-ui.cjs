@@ -660,11 +660,11 @@ test('external video chooser exposes registered-app fallback only on Linux', () 
   assert.ok(source.includes("invoke<OpenWithVideoApp[]>('cmd_list_open_with_video_apps')"), 'Linux Open with does not query registered desktop applications');
   assert.ok(source.includes("invoke<void>('cmd_open_video_with_app'"), 'Linux Open with does not hand the selected application to the native backend');
   assert.ok(source.includes('Choose another installed video player'), 'Open with action has no accessible helper text');
-  assert.match(source, /isLinux\s*&&\s*\(/, 'Open with action is not gated to Linux');
+  assert.match(source, /isDesktop\s*&&\s*\(/, 'Open with action is not available on desktop');
   assert.match(platform, /isLinux:\s*osType\s*===\s*'linux'/, 'Platform hook does not identify Linux');
 });
 
-test('external video chooser does not show the unsupported Open with action on Windows', async () => {
+test('external video chooser can open another installed player on Windows', async () => {
   const previousType = ipc.type;
   ipc.type = () => 'windows';
   try {
@@ -675,7 +675,7 @@ test('external video chooser does not show the unsupported Open with action on W
     h.render();
     assert.ok(h.button('MPV'), 'Windows MPV option is missing');
     assert.ok(h.button('VLC'), 'Windows VLC option is missing');
-    assert.equal(h.button('Open with…'), undefined, 'Windows shows an Open with action the backend cannot execute');
+    assert.ok(h.button('Open with…'), 'Windows Open with action is missing');
   } finally {
     ipc.type = previousType;
   }

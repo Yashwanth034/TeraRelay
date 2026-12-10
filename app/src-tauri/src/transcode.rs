@@ -742,7 +742,9 @@ pub async fn detect_ffmpeg(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
         let candidates = windows_ffmpeg_candidates(
             executable_dir.as_deref(),
             std::env::var_os("ProgramFiles").as_deref().map(Path::new),
-            std::env::var_os("ProgramFiles(x86)").as_deref().map(Path::new),
+            std::env::var_os("ProgramFiles(x86)")
+                .as_deref()
+                .map(Path::new),
             std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
         );
         for candidate in candidates {
@@ -755,9 +757,15 @@ pub async fn detect_ffmpeg(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
                     return Some(candidate);
                 }
                 Ok(false) => {
-                    log::warn!("Transcode: FFmpeg at {:?} failed the version check", candidate)
+                    log::warn!(
+                        "Transcode: FFmpeg at {:?} failed the version check",
+                        candidate
+                    )
                 }
-                Err(error) => log::warn!("Transcode: FFmpeg at {:?} could not run: {error}", candidate),
+                Err(error) => log::warn!(
+                    "Transcode: FFmpeg at {:?} could not run: {error}",
+                    candidate
+                ),
             }
         }
     }
@@ -2526,9 +2534,9 @@ mod playback_manager_tests {
             Some(Path::new(r"C:\Users\yash\AppData\Local")),
         );
         assert!(paths.iter().any(|path| path.ends_with("ffmpeg.exe")));
-        assert!(paths.iter().any(|path| {
-            path.ends_with(Path::new("ffmpeg").join("bin").join("ffmpeg.exe"))
-        }));
+        assert!(paths
+            .iter()
+            .any(|path| { path.ends_with(Path::new("ffmpeg").join("bin").join("ffmpeg.exe")) }));
         assert!(paths
             .iter()
             .any(|path| path.ends_with(Path::new("WinGet").join("Links").join("ffmpeg.exe"))));

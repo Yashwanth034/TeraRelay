@@ -472,7 +472,11 @@ pub fn windows_extra_video_players(
     program_files_x86: Option<&Path>,
 ) -> Vec<OpenWithVideoApp> {
     const PLAYERS: &[(&str, &str, &str)] = &[
-        ("potplayer", "PotPlayer", r"DAUM\PotPlayer\PotPlayerMini64.exe"),
+        (
+            "potplayer",
+            "PotPlayer",
+            r"DAUM\PotPlayer\PotPlayerMini64.exe",
+        ),
         ("mpc-hc", "MPC-HC", r"MPC-HC\mpc-hc64.exe"),
         ("mpc-be", "MPC-BE", r"MPC-BE x64\mpc-be64.exe"),
         ("smplayer", "SMPlayer", r"SMPlayer\smplayer.exe"),
@@ -685,12 +689,12 @@ mod tests {
 
     #[test]
     fn windows_open_with_lists_an_installed_player_other_than_vlc_or_mpv() {
-        let root = std::env::temp_dir().join(format!(
-            "terarelay-open-with-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("terarelay-open-with-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let player = root.join("DAUM").join("PotPlayer").join("PotPlayerMini64.exe");
+        let player = root
+            .join("DAUM")
+            .join("PotPlayer")
+            .join("PotPlayerMini64.exe");
         std::fs::create_dir_all(player.parent().unwrap()).unwrap();
         std::fs::write(&player, b"player").unwrap();
         let apps = windows_extra_video_players(Some(&root), None);

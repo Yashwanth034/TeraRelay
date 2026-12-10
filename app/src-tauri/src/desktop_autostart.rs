@@ -98,7 +98,10 @@ fn windows_startup_file() -> Result<std::path::PathBuf, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_entry_status(path: &std::path::Path, executable: &std::path::Path) -> Result<bool, String> {
+fn windows_entry_status(
+    path: &std::path::Path,
+    executable: &std::path::Path,
+) -> Result<bool, String> {
     match std::fs::read_to_string(path) {
         Ok(contents) if windows_autostart_matches(&contents, executable) => Ok(true),
         Ok(_) => Err("An existing TeraRelay startup command differs from the one managed by this app. It was left untouched.".into()),
@@ -126,7 +129,10 @@ fn update_windows_entry(enabled: bool) -> Result<bool, String> {
             .open(&path)
             .map_err(|error| format!("Cannot create TeraRelay startup command: {error}"))?;
         use std::io::Write;
-        if let Err(error) = file.write_all(script.as_bytes()).and_then(|_| file.sync_all()) {
+        if let Err(error) = file
+            .write_all(script.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(format!("Cannot save TeraRelay startup command: {error}"));

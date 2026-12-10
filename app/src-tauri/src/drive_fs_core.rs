@@ -1241,9 +1241,15 @@ mod tests {
         );
         assert_eq!(windows_explorer_name("CON.txt", &mut used, "d"), "_CON.txt");
         assert_eq!(windows_explorer_name("notes.", &mut used, "e"), "notes");
-        assert!(windows_symlink_stays_in_drive(1, "../collections/Movie.mkv"));
+        assert!(windows_symlink_stays_in_drive(
+            1,
+            "../collections/Movie.mkv"
+        ));
         assert!(!windows_symlink_stays_in_drive(0, "../outside.mkv"));
-        assert!(!windows_symlink_stays_in_drive(2, "C:/Users/Public/movie.mkv"));
+        assert!(!windows_symlink_stays_in_drive(
+            2,
+            "C:/Users/Public/movie.mkv"
+        ));
         assert!(windows_symlink_stays_in_drive(0, "collections/Movie.mkv"));
     }
 

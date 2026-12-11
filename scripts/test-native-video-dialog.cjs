@@ -74,7 +74,7 @@ mount(71, 'fixture.mkv');
     mpv.click();
     await waitFor(() => window.__qaCalls.some(call => call.name === 'cmd_open_video_in_external_player'), 'MPV native open command');
     const mpvCall = window.__qaCalls.find(call => call.name === 'cmd_open_video_in_external_player');
-    if (JSON.stringify(mpvCall.args) !== JSON.stringify({ playerId: 'mpv', messageId: 71, folderId: 42 })) {
+    if (JSON.stringify(mpvCall.args) !== JSON.stringify({ playerId: 'mpv', messageId: 71, folderId: 42, fileSize: 4096 })) {
       throw new Error('Incorrect MPV native command arguments: ' + JSON.stringify(mpvCall.args));
     }
     await waitFor(() => document.getElementById('qa-dialog-closed'), 'dialog close after MPV handoff');
@@ -87,7 +87,7 @@ mount(71, 'fixture.mkv');
     appButton.click();
     await waitFor(() => window.__qaCalls.some(call => call.name === 'cmd_open_video_with_app'), 'Open with native command');
     const appCall = window.__qaCalls.find(call => call.name === 'cmd_open_video_with_app');
-    if (JSON.stringify(appCall.args) !== JSON.stringify({ appId: 'celluloid', messageId: 72, folderId: 42 })) {
+    if (JSON.stringify(appCall.args) !== JSON.stringify({ appId: 'celluloid', messageId: 72, folderId: 42, fileSize: 4096 })) {
       throw new Error('Incorrect Open with native command arguments: ' + JSON.stringify(appCall.args));
     }
     await waitFor(() => document.getElementById('qa-dialog-closed'), 'dialog close after Open with handoff');

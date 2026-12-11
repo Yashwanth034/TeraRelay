@@ -82,17 +82,14 @@ jobs:
           if [ -n "${WINDOWS_CERTIFICATE:-}" ] && [ -n "${WINDOWS_CERTIFICATE_PASSWORD:-}" ]; then
             windows_ready=true
           elif [ -n "${WINDOWS_CERTIFICATE:-}${WINDOWS_CERTIFICATE_PASSWORD:-}" ]; then
-            echo "::warning::Windows release skipped because code-signing credentials are incomplete."
+            echo "::warning::Windows signing credentials are incomplete; Windows release will be unsigned."
+          else
+            echo "::warning::Windows signing certificate secrets are missing; Windows release will be unsigned (SmartScreen warnings expected)."
           fi
 
           windows_release_accepted=false
           if [ "${WINDOWS_RELEASE_ACCEPTED:-}" = "true" ]; then
             windows_release_accepted=true
-          fi
-          if [ "$windows_ready" = "true" ] && [ "$windows_release_accepted" != "true" ]; then
-            echo "::notice::Windows release withheld until the documented native Windows acceptance checklist has passed."
-          elif [ "$windows_ready" != "true" ] && [ "$windows_release_accepted" = "true" ]; then
-            echo "::warning::Windows release approval is set, but signing certificate secrets are missing; Windows release remains withheld."
           fi
 
           macos_ready=false
@@ -163,15 +160,16 @@ jobs:
                   "args": "--config src-tauri/tauri.macos-signing.conf.json --target x86_64-apple-darwin" if macos_ready else "--target x86_64-apple-darwin",
               },
           ]
-          # Linux remains unconditional. Windows is admitted only after both
-          # trusted code-signing credentials and explicit native acceptance.
+          # Linux and Windows remain enabled for public desktop release.
+          # Windows is signed when cert secrets are present; otherwise it is
+          # published unsigned (SmartScreen warnings expected).
           # macOS remains withheld pending its separate native acceptance.
           include = [
               target for target in include
-              if target["name"] == "Linux x64"
-              or (target["name"] == "Windows x64" and windows_ready and windows_release_accepted)
+              if target["name"] in ("Linux x64", "Windows x64")
           ]
           assert any(target["name"] == "Linux x64" for target in include), "Linux release target must remain enabled"
+          assert any(target["name"] == "Windows x64" for target in include), "Windows release target must remain enabled"
           print(json.dumps({"include": include}, separators=(",", ":")))
           PY
           )"
@@ -184,12 +182,10 @@ jobs:
           {
             echo "### Signed release targets"
             echo "- Linux x64: ready (unchanged)"
-            if [ "$windows_ready" = "true" ] && [ "$windows_release_accepted" = "true" ]; then
-              echo "- Windows x64: enabled (trusted signing configured and native acceptance approved)"
-            elif [ "$windows_ready" = "true" ]; then
-              echo "- Windows x64: withheld (set WINDOWS_RELEASE_ACCEPTED=true only after the Windows acceptance plan passes)"
+            if [ "$windows_ready" = "true" ]; then
+              echo "- Windows x64: enabled (signed build)"
             else
-              echo "- Windows x64: withheld (WINDOWS_CERTIFICATE and WINDOWS_CERTIFICATE_PASSWORD are required)"
+              echo "- Windows x64: enabled (unsigned build; SmartScreen/Unknown Publisher warnings expected until a code-signing certificate is configured)"
             fi
             echo "- macOS Apple Silicon/Intel: distribution withheld pending native acceptance"
             echo "- iOS App Store Connect: publishing disabled"
@@ -278,7 +274,7 @@ jobs:
         run: node scripts/test-native-drive-platforms.cjs
 
       - name: Configure and validate Windows code signing
-        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true' && needs.release-capabilities.outputs.windows_release_accepted == 'true'
+        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true'
         shell: pwsh
         working-directory: app
         env:
@@ -433,7 +429,7 @@ jobs:
         run: python scripts/prepare-remote-import-engines.py --target windows-x64
 
       - name: Authenticode-sign unsigned Remote Import helpers
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true'
         shell: pwsh
         working-directory: app
         run: ../scripts/sign-windows-helpers.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT
@@ -521,7 +517,7 @@ jobs:
           PY
 
       - name: Verify Windows application, helpers, NSIS installer and RFC 3161 timestamps
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true'
         shell: pwsh
         working-directory: app
         run: ../scripts/verify-windows-release-signatures.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT

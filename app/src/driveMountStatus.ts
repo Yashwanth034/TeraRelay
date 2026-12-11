@@ -5,6 +5,7 @@
 export interface NativeDriveMountStatus {
     supported: boolean;
     mounted: boolean;
+    mounting: boolean;
     native_recovery: boolean;
     mount_point: string | null;
     provider_kind?: string;
@@ -16,7 +17,7 @@ export function validateNativeDriveMountStatus(value: unknown): NativeDriveMount
     }
     const row = value as Record<string, unknown>;
     if (typeof row.supported !== 'boolean' || typeof row.mounted !== 'boolean'
-        || typeof row.native_recovery !== 'boolean'
+        || typeof row.mounting !== 'boolean' || typeof row.native_recovery !== 'boolean'
         || (row.mount_point !== null && typeof row.mount_point !== 'string')
         || (typeof row.mount_point === 'string' && row.mount_point.trim().length === 0)
         || (row.provider_kind !== undefined && typeof row.provider_kind !== 'string')
@@ -28,6 +29,7 @@ export function validateNativeDriveMountStatus(value: unknown): NativeDriveMount
     return {
         supported: row.supported,
         mounted: row.mounted,
+        mounting: row.mounting,
         native_recovery: row.native_recovery,
         mount_point: row.mount_point,
         provider_kind: row.provider_kind as string | undefined,

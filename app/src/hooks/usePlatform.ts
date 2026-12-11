@@ -6,6 +6,7 @@ export function usePlatform() {
     isMobile: false,
     isDesktop: true,
     isAndroid: false,
+    isLinux: false,
   });
 
   useEffect(() => {
@@ -19,6 +20,7 @@ export function usePlatform() {
         isMobile,
         isDesktop: !isMobile,
         isAndroid,
+        isLinux: osType === 'linux',
       });
     } catch (e) {
       // Fallback for browser/development environments
@@ -30,6 +32,7 @@ export function usePlatform() {
         isMobile,
         isDesktop: !isMobile,
         isAndroid,
+        isLinux: ua.includes('linux') && !isMobile,
       });
     }
   }, []);

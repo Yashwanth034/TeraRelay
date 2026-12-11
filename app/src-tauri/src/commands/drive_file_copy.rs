@@ -451,10 +451,6 @@ pub fn cmd_drive_file_copy_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&entries, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(error) = crate::drive_windows::refresh() {
-        log::warn!("Drive copy committed but Windows refresh failed: {error}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::drive_provider_ipc::signal_changes(&app) {
         log::warn!("Drive copy committed but macOS refresh failed: {error}");

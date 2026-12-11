@@ -47,8 +47,8 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
             supported = await invoke<boolean>('cmd_tdlib_transfer_supported').catch(() => false);
             setTdlibSupported(supported);
         }
-        // The desktop C++ engine does not exist on a phone. Always use the
-        // parallel transfer path there instead of asking or falling back slow.
+        // TDLib exists on Linux. Everywhere else, including Windows, start the
+        // fast MTProto transfer immediately instead of asking every time.
         if (!supported) return 'boost' as TransferEngine;
         // A native file picker or a rapid double click must never open two
         // competing engine dialogs. Resolve any abandoned request as cancelled.
@@ -119,7 +119,7 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
                             <button
                                 type="button"
                                 onClick={() => finish('tdlib')}
-                                disabled={tdlibSupported === false}
+                                disabled={tdlibSupported !== true}
                                 className="tr-modal-option flex w-full items-center gap-3 px-4 py-3 text-left disabled:cursor-not-allowed disabled:opacity-45"
                             >
                                 <span className="tr-modal-icon flex h-10 w-10 shrink-0 items-center justify-center">
@@ -130,9 +130,11 @@ export function TransferMethodProvider({ children }: { children: React.ReactNode
                                         TDLib / C++
                                     </span>
                                     <span className="block text-xs text-telegram-subtext">
-                                        {tdlibSupported === false
-                                            ? 'Not available on this platform'
-                                            : 'Native transfer engine'}
+                                        {tdlibSupported === null
+                                            ? 'Checking availability…'
+                                            : tdlibSupported
+                                                ? 'Native transfer engine'
+                                                : 'Not available on this platform'}
                                     </span>
                                 </span>
                             </button>

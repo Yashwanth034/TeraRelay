@@ -442,11 +442,11 @@ export function useFileUpload(
         }
     };
 
-    const cleanupTransferPartials = (item: QueueItem) => {
-        void invoke('cmd_cleanup_transfer_partials', {
+    const cleanupTransferPartials = async (item: QueueItem) => {
+        await invoke<number>('cmd_cleanup_transfer_partials', {
             transferId: item.id,
             destination: item.path || undefined,
-        }).catch(() => {});
+        });
     };
 
     const persistRemoteImportOutcome = async (
@@ -642,6 +642,7 @@ export function useFileUpload(
                         sourceIdentity: workingItem.sourceIdentity,
                         uploadName: workingItem.uploadName,
                         folderUploadRoot: workingItem.uploadGroupSourceRoot,
+                        driveFolderDirectoryId: workingItem.driveFolderDirectoryId,
                     });
                     completed = true;
 
@@ -811,6 +812,11 @@ export function useFileUpload(
                     ...i, status: 'paused', speedBytesPerSec: 0,
                 } : i));
             } else if (cancelledRef.current.has(workingItem.id)) {
+                try {
+                    await cleanupTransferPartials(workingItem);
+                } catch (cleanupError) {
+                    toast.error(`Upload cancelled, but temporary files could not be removed: ${String(cleanupError)}`);
+                }
                 cancelledRef.current.delete(workingItem.id);
                 try {
                     await persistRemoteImportOutcome(workingItem, { status: 'cancelled' });
@@ -1161,11 +1167,12 @@ export function useFileUpload(
             }
             await persist();
             for (const item of items) {
-                // The running worker cleans its source after the backend unwinds.
+                // Active workers clean only after the backend has released its handles.
                 // A manual Retry can supersede this cancellation while its save waits.
                 const current = queueRef.current.find(i => i.id === item.id);
                 if (!activeIdsRef.current.has(item.id) && (!current || current.status === 'cancelled')) {
                     await cleanupTempZip(item);
+                    await cleanupTransferPartials(item);
                 }
             }
         } catch (e) {
@@ -1194,11 +1201,7 @@ export function useFileUpload(
             if (activeIdsRef.current.has(item.id)) {
                 pausedRef.current.delete(item.id);
                 cancelledRef.current.add(item.id);
-                invoke('cmd_cancel_transfer', { transferId: item.id })
-                    .then(() => cleanupTransferPartials(item))
-                    .catch(() => {});
-            } else {
-                cleanupTransferPartials(item);
+                invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => {});
             }
         }
         setUploadQueue(q => q
@@ -1217,11 +1220,7 @@ export function useFileUpload(
         if (activeIdsRef.current.has(id)) {
             pausedRef.current.delete(id);
             cancelledRef.current.add(id);
-            invoke('cmd_cancel_transfer', { transferId: id })
-                .then(() => cleanupTransferPartials(item))
-                .catch(() => {});
-        } else {
-            cleanupTransferPartials(item);
+            invoke('cmd_cancel_transfer', { transferId: id }).catch(() => {});
         }
         setUploadQueue(q => item.status === 'pending' && !item.uploadGroupId
             ? q.filter(i => i.id !== id)
@@ -1372,7 +1371,7 @@ export function useFileUpload(
         void persist(next)
             .then(async () => {
                 await cleanupTempZip(item);
-                cleanupTransferPartials(item);
+                await cleanupTransferPartials(item);
             })
             .catch(error => {
                 setUploadQueue(current => current.some(i => i.id === id) ? current : [...current, item]);
@@ -1387,8 +1386,8 @@ export function useFileUpload(
         )) return;
         const next = queueRef.current.filter(item => item.uploadGroupId !== groupId);
         setUploadQueue(next);
-        void persist(next).then(() => {
-            for (const item of group) cleanupTransferPartials(item);
+        void persist(next).then(async () => {
+            for (const item of group) await cleanupTransferPartials(item);
         }).catch(error => {
             setUploadQueue(current => {
                 const missing = group.filter(item => !current.some(candidate => candidate.id === item.id));

@@ -1,7 +1,10 @@
 import type { TelegramFile } from './types';
 
 export interface UniversalSearchResult {
-    file: TelegramFile;
+    kind: 'file' | 'folder';
+    file: TelegramFile | null;
+    folderId?: string | null;
+    folderName?: string | null;
     channelId: number | string | null;
     channelName: string;
     folderPath: string | null;
@@ -9,7 +12,10 @@ export interface UniversalSearchResult {
 }
 
 export interface UniversalSearchResultPayload {
-    file: TelegramFile;
+    kind?: string | null;
+    file?: TelegramFile | null;
+    folderId?: string | null;
+    folderName?: string | null;
     channelId?: number | string | null;
     channelName?: string | null;
     folderPath?: string | null;
@@ -35,27 +41,57 @@ export function canRunUniversalSearch(value: string): boolean {
     return normalizeUniversalSearchQuery(value).length >= 3;
 }
 
+export function resolveUniversalSearchChannelId(
+    channelId: number | string | null | undefined,
+): number | null {
+    if (channelId === null || channelId === undefined) return null;
+    const resolved = typeof channelId === 'number' ? channelId : Number(channelId);
+    return Number.isSafeInteger(resolved) && resolved !== 0 ? resolved : null;
+}
+
 export function normalizeUniversalSearchResults(
     payloads: UniversalSearchResultPayload[] | null | undefined,
 ): UniversalSearchResult[] {
-    return (payloads ?? [])
-        .filter(payload => payload?.file
-            && typeof payload.file.id === 'number'
-            && typeof payload.file.name === 'string'
-            && payload.source !== 'telegram')
-        .map(payload => ({
+    const out: UniversalSearchResult[] = [];
+    for (const payload of (payloads ?? [])) {
+        const kind = payload?.kind === 'folder' ? 'folder' : 'file';
+        if (kind === 'folder') {
+            if (!payload?.folderId || !payload?.folderName) continue;
+            out.push({
+                kind: 'folder',
+                file: null,
+                folderId: payload.folderId,
+                folderName: payload.folderName,
+                channelId: payload.channelId ?? null,
+                channelName: payload.channelName?.trim() || 'Unknown channel',
+                folderPath: payload.folderPath?.trim() || null,
+                source: 'cache',
+            });
+            continue;
+        }
+        if (!payload?.file
+            || typeof payload.file.id !== 'number'
+            || typeof payload.file.name !== 'string'
+            || payload.source === 'telegram') continue;
+        out.push({
+            kind: 'file',
             file: payload.file,
             channelId: payload.channelId ?? null,
             channelName: payload.channelName?.trim() || 'Unknown channel',
             folderPath: payload.folderPath?.trim() || null,
-            source: 'cache' as const,
-        }));
+            source: 'cache',
+        });
+    }
+    return out;
 }
 
 function resultKey(result: UniversalSearchResult): string {
-    const file = result.file;
+    if (result.kind === 'folder') {
+        return `${result.channelId === null || result.channelId === undefined ? '' : String(result.channelId)}:folder:${result.folderId ?? ''}`;
+    }
+    const file = result.file!;
     const identity = file.logical_file_id ?? String(file.id);
-    return `${result.channelId === null || result.channelId === undefined ? '' : String(result.channelId)}:${identity}`;
+    return `${result.channelId === null || result.channelId === undefined ? '' : String(result.channelId)}:file:${identity}`;
 }
 
 export function dedupeUniversalResults(results: UniversalSearchResult[]): UniversalSearchResult[] {
@@ -71,7 +107,9 @@ export function dedupeUniversalResults(results: UniversalSearchResult[]): Univer
 }
 
 function resultRank(result: UniversalSearchResult, query: string): number {
-    const name = (result.file.stack_name ?? result.file.name).toLocaleLowerCase();
+    const name = (result.kind === 'folder'
+        ? (result.folderName ?? '')
+        : (result.file?.stack_name ?? result.file?.name ?? '')).toLocaleLowerCase();
     const needle = query.toLocaleLowerCase();
     if (name === needle) return 0;
     if (name.startsWith(needle)) return 1;
@@ -101,7 +139,9 @@ export function groupUniversalResults(results: UniversalSearchResult[], query: s
             results: group.results.sort((a, b) => {
                 const rank = resultRank(a, needle) - resultRank(b, needle);
                 if (rank !== 0) return rank;
-                return (a.file.stack_name ?? a.file.name).localeCompare(b.file.stack_name ?? b.file.name);
+                const an = a.kind === 'folder' ? (a.folderName ?? '') : (a.file?.stack_name ?? a.file?.name ?? '');
+                const bn = b.kind === 'folder' ? (b.folderName ?? '') : (b.file?.stack_name ?? b.file?.name ?? '');
+                return an.localeCompare(bn);
             }),
         }))
         .sort((a, b) => a.channelName.localeCompare(b.channelName));

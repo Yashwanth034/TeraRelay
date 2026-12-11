@@ -52,7 +52,7 @@ import { useFileDownload } from '../../hooks/useFileDownload';
 import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import { useSettings } from '../../context/SettingsContext';
 import { useConfirm } from '../../context/ConfirmContext';
-import type { UniversalSearchResult } from '../../universalSearch';
+import { resolveUniversalSearchChannelId, type UniversalSearchResult } from '../../universalSearch';
 import {
     isPosterFetchableVideo,
     mediaClientKey,
@@ -251,6 +251,33 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         };
     }, [queryClient]);
 
+    useEffect(() => {
+        let unlisten: (() => void) | undefined;
+        let disposed = false;
+        void listen('drive-metadata-updated', () => {
+            void queryClient.invalidateQueries({ queryKey: ['drive-channel-file-paths'] });
+        }).then(stop => {
+            if (disposed) stop();
+            else unlisten = stop;
+        }).catch(error => console.warn('Could not subscribe to Drive metadata refresh:', error));
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, [queryClient]);
+
+    // A channel file scan lazily indexes Telegram manifests. Refresh the folder
+    // index once the listing is ready so remote placements can be resolved.
+    const refreshedDrivePathsFolderRef = useRef<number | null>(null);
+    useEffect(() => {
+        if (activeFolderId === null || isLoading || isFetching || error) return;
+        if (refreshedDrivePathsFolderRef.current === activeFolderId) return;
+        refreshedDrivePathsFolderRef.current = activeFolderId;
+        void queryClient.invalidateQueries({
+            queryKey: ['drive-channel-file-paths', activeFolderId],
+        });
+    }, [activeFolderId, isLoading, isFetching, error, queryClient]);
+
     // Keep file-array identity stable during transfer progress and unrelated UI updates.
     // The file explorer sorts/virtualizes this array; recreating it on every
     // dashboard render causes avoidable O(n log n) work and thumbnail updates.
@@ -280,23 +307,31 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const sharedSort: ChannelViewSort = isChannelViewSort(channelMediaSettings?.viewSort)
         ? channelMediaSettings.viewSort
         : 'oldest';
-    const [sortOverride, setSortOverride] = useState<ChannelViewSort | null>(null);
+    const [sortOverride, setSortOverride] = useState<{
+        folderId: number;
+        sort: ChannelViewSort | null;
+    } | null>(null);
     useEffect(() => {
-        setSortOverride(activeFolderId === null ? null : readSortOverride(activeFolderId));
+        setSortOverride(activeFolderId === null
+            ? null
+            : { folderId: activeFolderId, sort: readSortOverride(activeFolderId) });
     }, [activeFolderId]);
-    const channelViewSort = (!activeChannelReadOnly ? sharedSort : (sortOverride ?? sharedSort));
+    const activeSortOverride = sortOverride?.folderId === activeFolderId
+        ? sortOverride.sort
+        : null;
+    const channelViewSort = (!activeChannelReadOnly ? sharedSort : (activeSortOverride ?? sharedSort));
     const handleChannelViewSort = useCallback(async (sort: ChannelViewSort) => {
         if (activeFolderId === null) return;
         if (!activeChannelReadOnly) {
             await invoke('cmd_set_channel_view_sort', { folderId: activeFolderId, sort });
             writeSortOverride(activeFolderId, null);
-            setSortOverride(null);
+            setSortOverride({ folderId: activeFolderId, sort: null });
             await reloadChannelMediaSettings();
             return;
         }
         const next = sort === sharedSort ? null : sort;
         writeSortOverride(activeFolderId, next);
-        setSortOverride(next);
+        setSortOverride({ folderId: activeFolderId, sort: next });
     }, [activeChannelReadOnly, activeFolderId, reloadChannelMediaSettings, sharedSort]);
     const posterMedia = useMediaMetadata({
         files: postersEnabled ? displayedFiles : [],
@@ -790,6 +825,15 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const handleUniversalSearchSelect = (result: UniversalSearchResult) => {
         setShowUniversalSearch(false);
         setSelectedIds([]);
+        if (result.kind === 'folder') {
+            // Folder result: open the folder's channel context when available.
+            if (result.channelId !== null && result.channelId !== undefined) {
+                const folderId = typeof result.channelId === 'number' ? result.channelId : Number(result.channelId);
+                if (Number.isSafeInteger(folderId) && folderId > 0) setActiveFolderId(folderId);
+            }
+            return;
+        }
+        if (!result.file) return;
         setActiveFolderId(result.file.folder_id ?? null);
         handlePreview(result.file, [result.file]);
     };
@@ -798,9 +842,22 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         result: UniversalSearchResult,
         action: 'locate' | 'addVersion',
     ) => {
-        const folderId = result.file.folder_id
-            ?? (typeof result.channelId === 'number' ? result.channelId : Number(result.channelId));
-        if (!Number.isSafeInteger(folderId) || folderId <= 0) return;
+        const resultChannelId = resolveUniversalSearchChannelId(result.channelId);
+        if (result.kind === 'folder' || !result.file) {
+            // Folder results don't have a file target to locate/add as version.
+            if (resultChannelId !== null) {
+                setShowUniversalSearch(false);
+                setActiveFolderId(resultChannelId);
+            }
+            return;
+        }
+        // Locate must use the channel/view that produced the search result.
+        // On Windows shared channels this is the negative view ID, not the
+        // positive Telegram storage peer ID stored on the file metadata.
+        const folderId = action === 'locate'
+            ? resultChannelId
+            : result.file.folder_id ?? resultChannelId;
+        if (typeof folderId !== 'number' || !Number.isSafeInteger(folderId) || folderId === 0) return;
 
         if (action === 'addVersion' && folders.find(folder => folder.id === folderId)?.role === 'member') {
             toast.info('Version stacks can only be changed by the channel owner.');
@@ -1309,6 +1366,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
                     postersEnabled={settings.postersEnabled}
                     channelMode={activeFolderId !== null}
                     readOnly={activeChannelReadOnly}
+                    assumeTeluguAudio={activeFolderId !== null && activeChannel?.role === 'owner'}
                     onMatch={activeChannelReadOnly ? undefined : (file) => setMatchTarget(file)}
                 />
             )}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { QueueItem } from "../../../types";
 import { AlertCircle, ChevronDown, ChevronRight, Folder, Pause, Play, RotateCcw, X } from "lucide-react";
-import { formatBytes } from "../../../utils";
+import { fileNameFromPath, formatBytes } from "../../../utils";
 import { FolderUploadContents } from './FolderUploadContents';
 
 interface UploadQueueProps {
@@ -97,7 +97,8 @@ export function UploadQueue({
     const renderItem = (item: QueueItem, grouped = false) => {
                     const active = item.status === 'uploading' || item.status === 'downloading';
                     const showProgress = active || item.status === 'pausing' || item.status === 'paused';
-                    const filename = item.uploadGroupRelativePath || item.driveFileName || (item.url || item.path).split('/').pop();
+                    const filename = item.uploadGroupRelativePath || item.driveFileName || item.uploadName || fileNameFromPath(item.url || item.path);
+                    const engineLabel = item.transferEngine === 'tdlib' ? 'TDLib / C++' : item.transferEngine === 'boost' ? 'TeraRelay Boost · MTProto' : null;
 
                     return (
                         <div key={item.id} role="listitem" aria-label={`Upload ${filename || 'transfer'}, ${item.status}`} className="tr-transfer-item flex flex-col gap-1.5 p-2.5">
@@ -112,9 +113,10 @@ export function UploadQueue({
                                     item.status === 'error' ? 'bg-red-500' : 'bg-green-500'
                                 }`} />
 
-                                <div className="flex-1 truncate text-telegram-subtext" title={item.url || item.path}>
+                                <div className="flex-1 min-w-0 truncate text-telegram-subtext" title={filename}>
                                     {filename}
                                 </div>
+                                {engineLabel && <span className="shrink-0 text-[10px] text-telegram-subtext">{engineLabel}</span>}
 
                                 {active && (
                                     <>

@@ -1,0 +1,105 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.resolve(__dirname, '..');
+const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
+
+const release = read('.github/workflows/release.yml');
+const ci = read('.github/workflows/ci.yml');
+const configure = read('scripts/configure-windows-code-signing.ps1');
+const signHelpers = read('scripts/sign-windows-helpers.ps1');
+const verify = read('scripts/verify-windows-release-signatures.ps1');
+const releaseGuide = read('WINDOWS_RELEASE.md');
+const driveMount = read('app/src-tauri/src/drive_mount.rs');
+const driveCore = read('app/src-tauri/src/drive_fs_core.rs');
+const downloadOutput = read('app/src-tauri/src/download_output.rs');
+const nsisHook = read('app/src-tauri/windows/nsis/legacy-drive-cleanup.nsh');
+const remoteImport = read('app/src-tauri/src/commands/remote_import.rs');
+const frontendUtils = read('app/src/utils.ts');
+const acceptancePlan = read('WINDOWS_RELEASE_TEST_PLAN.md');
+const tauri = JSON.parse(read('app/src-tauri/tauri.conf.json'));
+
+assert.match(release, /WINDOWS_CERTIFICATE:\s*\$\{\{\s*secrets\.WINDOWS_CERTIFICATE\s*\}\}/);
+assert.match(release, /WINDOWS_CERTIFICATE_PASSWORD:\s*\$\{\{\s*secrets\.WINDOWS_CERTIFICATE_PASSWORD\s*\}\}/);
+assert.match(release, /WINDOWS_RELEASE_ACCEPTED:\s*\$\{\{\s*vars\.WINDOWS_RELEASE_ACCEPTED\s*\}\}/);
+assert.match(release, /target\["name"\] == "Linux x64"/);
+assert.match(release, /target\["name"\] == "Windows x64" and windows_ready and windows_release_accepted/);
+assert.match(release, /windows_release_accepted=\$windows_release_accepted/);
+assert.match(release, /Configure and validate Windows code signing/);
+assert.match(release, /sign-windows-helpers\.ps1/);
+assert.match(release, /verify-windows-release-signatures\.ps1/);
+assert.match(release, /TERARELAY_WINDOWS_SIGNING_THUMBPRINT/);
+assert.match(ci, /signed_windows_preview:/);
+assert.match(ci, /Configure signed Windows QA preview/);
+assert.match(ci, /Build signed Windows QA preview bundle/);
+assert.match(ci, /Verify signed Windows QA preview and all executable signatures/);
+assert.match(ci, /actions\/setup-python@v6[\s\S]*?if: runner\.os == 'Windows'[\s\S]*?python-version: \"3\.12\"/);
+assert.match(release, /actions\/setup-python@v6[\s\S]*?if: matrix\.platform == 'windows-latest'[\s\S]*?python-version: "3\.12"/);
+
+assert.match(configure, /1\.3\.6\.1\.5\.5\.7\.3\.3/);
+assert.match(configure, /X509Chain/);
+assert.match(configure, /certificateThumbprint = \$certificate\.Thumbprint/);
+assert.match(configure, /digestAlgorithm = 'sha256'/);
+assert.match(configure, /timestampUrl = \$TimestampUrl/);
+assert.match(configure, /tsp = \$true/);
+assert.match(configure, /PreviewOnly/);
+assert.match(configure, /createUpdaterArtifacts = \$false/);
+assert.match(configure, /targets = @\('nsis'\)/);
+assert.match(configure, /installMode = 'currentUser'/);
+assert.match(configure, /Remove-Item -LiteralPath \$pfxPath/);
+
+assert.match(signHelpers, /yt-dlp\.exe/);
+assert.match(signHelpers, /gallery-dl\.exe/);
+assert.match(signHelpers, /Get-AuthenticodeSignature/);
+assert.match(signHelpers, /sign \/sha1 \$CertificateThumbprint \/fd SHA256 \/tr \$TimestampUrl \/td SHA256/);
+assert.match(signHelpers, /Status -ne 'Valid'/);
+
+assert.match(verify, /target\\release/);
+assert.match(verify, /terarelay\.exe/);
+assert.match(verify, /\*-setup\.exe/);
+assert.match(verify, /bundle\\msi/);
+assert.match(verify, /TimeStamperCertificate/);
+assert.match(verify, /isTeraRelaySignature/);
+assert.match(verify, /SignerCertificate\.Thumbprint/);
+assert.match(verify, /signtoolPath verify \/pa \/all \/v/);
+assert.match(verify, /ffprobe\.exe/);
+
+assert.match(ci, /Configure Windows preview as a per-user NSIS-only installer/);
+assert.match(ci, /targets:\['nsis'\]/);
+assert.match(ci, /if \(\$msi\.Count -ne 0\)/);
+assert.match(ci, /if \(\$signature\.Status -ne 'NotSigned'\)/);
+assert.match(ci, /WINDOWS-PREVIEW-ONLY\.txt/);
+assert.match(ci, /Configure Linux preview bundles without release updater artifacts/);
+
+assert.equal(tauri.bundle.windows.nsis.installerHooks, 'windows/nsis/legacy-drive-cleanup.nsh');
+assert.ok(!('wix' in tauri.bundle.windows), 'Windows Explorer Drive WiX integration must not be bundled');
+assert.match(releaseGuide, /per-user NSIS installer/);
+assert.match(releaseGuide, /WINDOWS_RELEASE_ACCEPTED/);
+assert.match(releaseGuide, /EV certificates do not provide an instant SmartScreen bypass/);
+assert.match(acceptancePlan, /Windows no longer mounts TeraRelay Drive/);
+assert.match(acceptancePlan, /WINDOWS_RELEASE_ACCEPTED/);
+assert.match(ci, /Parse Windows release PowerShell scripts/);
+assert.match(ci, /Parser\]::ParseFile/);
+assert.doesNotMatch(driveMount, /windows-cloud-files/);
+assert.doesNotMatch(driveMount, /crate::drive_windows::connect/);
+assert.doesNotMatch(nsisHook, /--unregister-drive-sync-root/);
+assert.doesNotMatch(nsisHook, /%USERPROFILE%\\\\TeraRelay Drive/);
+assert.match(nsisHook, /DeleteRegKey HKCU/);
+assert.match(nsisHook, /NSIS_HOOK_POSTINSTALL/);
+assert.match(nsisHook, /NSIS_HOOK_PREUNINSTALL/);
+assert.match(driveCore, /pub fn validate_windows_path_component/);
+assert.match(downloadOutput, /#\[cfg\(windows\)\][\s\S]*?fn validate_destination_filename/);
+assert.match(downloadOutput, /validate_destination_filename\(&destination\)\?/);
+assert.match(downloadOutput, /validate_destination_filename\(&requested\)\?/);
+assert.match(remoteImport, /#\[cfg\(windows\)\][\s\S]*?let device_stem = safe/);
+assert.match(remoteImport, /fn windows_import_names_avoid_reserved_device_filenames/);
+assert.match(frontendUtils, /export const isWindowsPlatform/);
+assert.match(frontendUtils, /sanitizeFilename\(name: string, windows = isWindowsPlatform\)/);
+assert.match(frontendUtils, /COM\[1-9¹²³\]/);
+assert.match(nsisHook, /HKCU/);
+assert.doesNotMatch(nsisHook, /HKLM/);
+assert.match(ci, /installMode:'currentUser'/);
+assert.match(configure, /installMode = 'currentUser'/);
+
+console.log('Windows release signing, per-user NSIS, preview and acceptance contracts passed.');

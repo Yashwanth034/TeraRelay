@@ -166,7 +166,8 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
     useEffect(() => {
         if (!isOpen) return;
         try {
-            if (operatingSystemType() !== 'linux') return;
+            const os = operatingSystemType();
+            if (os !== 'linux') return;
         } catch {
             return;
         }
@@ -222,7 +223,8 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
             const enabled = await invoke<boolean>('cmd_desktop_autostart_set', { enabled: !linuxAutostartEnabled });
             setLinuxAutostartEnabled(enabled);
             setLinuxAutostartError(null);
-            toast.success(enabled ? 'TeraRelay Drive will start after Linux sign-in.' : 'TeraRelay Drive login startup disabled.');
+            const signedIn = 'TeraRelay Drive will start after Linux sign-in.';
+            toast.success(enabled ? signedIn : 'TeraRelay Drive login startup disabled.');
         } catch (error) {
             setLinuxAutostartError(String(error));
             toast.error('Could not change TeraRelay startup preference.');
@@ -1410,8 +1412,7 @@ export function SettingsModal({ isOpen, onClose, canManagePosters = false }: Set
                                         <div className="min-w-0">
                                             <p className="text-sm text-telegram-text font-medium">Start TeraRelay Drive when I sign in</p>
                                             <p className="text-xs text-telegram-subtext">
-                                                Starts hidden in the tray after Linux login. Closing the window keeps Drive mounted;
-                                                Quit TeraRelay unmounts it. Open TeraRelay normally to return.
+                                                Starts hidden in the tray after Linux login. Closing the window keeps Drive mounted; Quit TeraRelay unmounts it. Open TeraRelay normally to return.
                                             </p>
                                             {linuxAutostartError && (
                                                 <p className="mt-1 text-xs text-red-400" role="alert">

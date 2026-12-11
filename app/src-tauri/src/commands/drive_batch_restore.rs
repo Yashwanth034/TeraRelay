@@ -417,14 +417,14 @@ pub fn cmd_drive_batch_restore_preview(
 }
 #[tauri::command]
 pub fn cmd_drive_batch_restore_apply(
-    app: AppHandle,
+    _app: AppHandle,
     db: State<'_, DbConnection>,
     request: BatchRestoreRequest,
 ) -> Result<BatchRestoreApplied, String> {
     // The mounted Linux restore path has a separate FUSE/kernel handshake.
     // A local batch must not bypass it while an active mount owns the namespace.
     #[cfg(target_os = "linux")]
-    let _mount_exclusion = app
+    let _mount_exclusion = _app
         .try_state::<crate::drive_mount::DriveMountState>()
         .ok_or("Drive mount safety state unavailable; batch restore refused")?
         .acquire_unmounted_batch_restore()?;
@@ -436,16 +436,12 @@ pub fn cmd_drive_batch_restore_apply(
             .map_err(|_| "Drive database unavailable".to_string())?;
         apply(&conn, &request)?
     };
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Batch restore committed, Windows provider refresh pending: {e}");
-    }
     #[cfg(target_os = "macos")]
-    if let Err(e) = crate::drive_provider_ipc::signal_changes(&app) {
+    if let Err(e) = crate::drive_provider_ipc::signal_changes(&_app) {
         log::warn!("Batch restore committed, macOS provider refresh pending: {e}");
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = &app;
+    let _ = &_app;
     Ok(done)
 }
 

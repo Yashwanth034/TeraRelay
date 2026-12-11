@@ -42,183 +42,89 @@ rejectText(core, 'NSFileProvider', 'portable Drive core must not depend on Apple
 
 const lib = read('app/src-tauri/src/lib.rs');
 requireText(lib, 'pub mod drive_fs_core;', 'Rust crate must register the shared Drive core module');
+requireText(lib, 'commands::cmd_drive_ensure_imported_layout', 'Windows post-sync folder index command must be exposed to the WebView');
+requireText(lib, 'commands::cmd_drive_repair_imported_channel_folders', 'Windows folder-tombstone recovery command must be exposed to the WebView');
 
 const mount = read('app/src-tauri/src/drive_mount.rs');
-requireText(
-  mount,
-  'impl DriveFsBackend for TeraRelayFs',
-  'Linux Drive engine must implement the shared Drive backend contract',
-);
-requireText(
-  mount,
-  'DriveFsCore::new',
-  'Linux FUSE adapter must be constructed through the shared Drive core',
-);
-requireText(
-  mount,
-  'DriveNodeId::Pending(id) => drive_pending_by_id(conn, id)',
-  'portable Pending identities must resolve by their exact pending ID',
-);
-requireText(
-  mount,
-  'crate::drive_lookup::pending_for_file(conn, id)',
-  'portable File identities must resolve their pending overlay before the remote file',
-);
-requireText(
-  mount,
-  'Node::Pending(pending) => DriveNodeMetadata {',
-  'pending files must have explicit portable metadata mapping',
-);
-requireText(
-  mount,
-  '.unwrap_or_else(|| pending.id.clone())',
-  'pending files must expose a stable base/new file id before and after finalization',
-);
+requireText(mount, 'The native Explorer Drive is disabled on Windows', 'Windows native Explorer Drive must be disabled');
+requireText(mount, '"unsupported"', 'Windows Drive status must report unsupported');
+const windowsMountMatch = mount.match(/#\[cfg\(target_os = "windows"\)\]\s*#\[tauri::command\]\s*pub fn cmd_drive_mount\([\s\S]*?\n\}/);
+assert.ok(windowsMountMatch, 'Windows mount command must remain a platform-specific stub');
+const windowsMount = windowsMountMatch[0];
+rejectText(windowsMount, 'unregister_known_sync_root', 'Windows startup must not unregister a Cloud Files root');
+rejectText(windowsMount, 'drive_windows::connect', 'Windows startup must not connect a Cloud Files provider');
+const windowsRecoveryMatch = mount.match(/#\[cfg\(target_os = "windows"\)\]\s*#\[tauri::command\]\s*pub fn cmd_drive_recover_pending\([\s\S]*?\n\}/);
+assert.ok(windowsRecoveryMatch, 'Windows pending-write recovery command must remain available');
+requireText(windowsRecoveryMatch[0], 'build_drive_fs_core', 'Windows must keep in-app pending-write recovery');
+requireText(windowsRecoveryMatch[0], '.recover_pending()', 'Windows pending writes must be recovered without Explorer');
+rejectText(windowsRecoveryMatch[0], 'ensure_imported_layout', 'Windows must not create fallback root entries before remote metadata sync');
+rejectText(windowsRecoveryMatch[0], 'drive_windows', 'pending-write recovery must not call the retired Explorer provider');
+requireText(mount, 'impl DriveFsBackend for TeraRelayFs', 'Linux Drive engine must implement the shared Drive backend contract');
+requireText(mount, 'DriveFsCore::new', 'Linux FUSE adapter must be constructed through the shared Drive core');
+requireText(mount, 'DriveNodeId::Pending(id) => drive_pending_by_id(conn, id)', 'portable Pending identities must resolve by their exact pending ID');
+requireText(mount, 'crate::drive_lookup::pending_for_file(conn, id)', 'portable File identities must resolve their pending overlay before the remote file');
+requireText(mount, 'Node::Pending(pending) => DriveNodeMetadata {', 'pending files must have explicit portable metadata mapping');
+requireText(mount, '.unwrap_or_else(|| pending.id.clone())', 'pending files must expose a stable base/new file id before and after finalization');
 
-// Task 3 RED gate: Windows must use native Cloud Files + shell sync-root
-// registration and must also monitor local creates/content edits.
+// Windows Explorer Drive is retired without touching the Linux or macOS adapters.
+rejectText(lib, 'drive_windows', 'the retired Windows Cloud Files provider must be fully removed from the Rust crate');
+assert.ok(!exists('app/src-tauri/src/drive_windows.rs'), 'retired Windows Cloud Files provider source must be removed');
+requireText(lib, 'pub mod drive_provider_ipc;', 'macOS File Provider remains registered');
+requireText(lib, 'pub mod drive_posix;', 'portable and Linux Drive code remains available');
+const continuity = read('app/src/hooks/useDeviceContinuity.ts');
+requireText(continuity, 'if (isWindowsPlatform) return;', 'Windows must skip native Drive auto-mount polling');
+requireText(continuity, "invoke<unknown>('cmd_drive_get_snapshot')", 'Windows must retain Telegram-backed folder metadata continuity');
+requireText(continuity, "invoke<unknown>('cmd_drive_sync_metadata')", 'Windows must retain cloud metadata sync');
+requireText(continuity, "invoke<number>('cmd_drive_repair_imported_channel_folders')", 'Windows must recover imported folder tombstones only after cloud metadata reconciliation');
+requireText(continuity, "invoke('cmd_drive_ensure_imported_layout')", 'Windows must initialize its in-app channel folder index after remote metadata sync');
+const repairIndex = continuity.indexOf("invoke<number>('cmd_drive_repair_imported_channel_folders')");
+const importIndex = continuity.indexOf("invoke('cmd_drive_ensure_imported_layout')");
 assert.ok(
-  exists('app/src-tauri/src/drive_windows.rs'),
-  'Windows Cloud Files provider app/src-tauri/src/drive_windows.rs must exist',
+  repairIndex >= 0 && importIndex > repairIndex,
+  'Windows must restore folders hidden by stale tombstones before creating fallback imports',
 );
-const windowsProvider = read('app/src-tauri/src/drive_windows.rs');
-for (const needle of [
-  'CfRegisterSyncRoot',
-  'CfConnectSyncRoot',
-  'CfCreatePlaceholders',
-  'CfExecute',
-  'CF_CALLBACK_TYPE_FETCH_DATA',
-  'decode_provider_identity',
-  'ReadDirectoryChangesW',
-  'reconcile_local_tree',
-  'placeholder_state',
-  'prune_stale_placeholders',
-  'placeholder_matches_remote_path',
-  'provider_delete_suppression',
-  'mark_local_item_in_sync',
-  'reconcile_connected_tree',
-]) {
-  requireText(windowsProvider, needle, `Windows provider must contain ${needle}`);
-}
-rejectText(windowsProvider.toLowerCase(), 'winfsp', 'Windows provider must not depend on WinFsp');
-requireText(windowsProvider, 'Windows Drive rename callback panicked', 'Windows rename callback must catch Rust panics before crossing FFI');
-requireText(windowsProvider, 'Windows Drive delete callback panicked', 'Windows delete callback must catch Rust panics before crossing FFI');
-requireText(windowsProvider, 'consume_provider_delete_suppression', 'provider-driven stale placeholder deletion must not echo into remote deletion');
-requireText(windowsProvider, 'ModifiedDataSize', 'stale placeholder cleanup must preserve locally modified content');
-requireText(windowsProvider, 'CF_IN_SYNC_STATE_IN_SYNC', 'Windows dirty detection must preserve zero-byte truncations and other out-of-sync placeholders');
-requireText(windowsProvider, 'locally_dirty', 'Windows placeholder reconciliation must use explicit dirty state');
-requireText(windowsProvider, 'Primary: CF_POPULATION_POLICY_ALWAYS_FULL', 'preprojected Windows namespace must not request unimplemented FETCH_PLACEHOLDERS callbacks');
-requireText(windowsProvider, 'CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT', 'Windows sync root must be marked fully populated');
-requireText(windowsProvider, 'CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION', 'projected Windows directories must be marked fully populated');
-requireText(windowsProvider, 'CF_SYNC_ROOT_INFO_STANDARD', 'existing Windows sync-root ownership must be inspected before update');
-requireText(windowsProvider, 'aligned_query_buffer', 'CfAPI variable-size query structs must use aligned storage');
-rejectText(windowsProvider, 'vec![0u8; size_of::<CF_SYNC_ROOT_STANDARD_INFO>()', 'sync-root info must not cast byte-aligned storage to a C struct');
-rejectText(windowsProvider, 'vec![0u8; size_of::<CF_PLACEHOLDER_STANDARD_INFO>()', 'placeholder info must not cast byte-aligned storage to a C struct');
-requireText(windowsProvider, 'already registered by another sync provider', 'Windows must refuse to take over another provider sync root');
-const registerStart = windowsProvider.indexOf('fn register_sync_root(');
-const registerEnd = windowsProvider.indexOf('fn metadata_to_fs(', registerStart);
-assert.ok(registerStart >= 0 && registerEnd > registerStart, 'Windows register_sync_root body must be inspectable');
-const registerBody = windowsProvider.slice(registerStart, registerEnd);
-requireText(registerBody, 'metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0', 'Windows sync root must reject junctions and other reparse-point roots');
-requireText(windowsProvider, 'core.abort_write(&write_item.id)', 'Windows local import failures must roll back pending writes');
-requireText(windowsProvider, 'walk_local(core, root, &path, depth + 1)?;', 'Windows reconnect scan must recurse through every Drive directory to recover nested offline edits');
-rejectText(windowsProvider, 'if !was_placeholder {', 'Windows reconnect scan must not skip nested offline edits merely because their parent is already a placeholder');
-rejectText(windowsProvider, 'CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION', 'Windows provider must allow its local-edit importer to hydrate untouched ranges of edited placeholders');
-requireText(windowsProvider, 'provider_range_covers', 'Windows cancellation must distinguish partial from full fetch cancellation');
-requireText(windowsProvider, 'CfUnregisterSyncRoot', 'Windows provider uninstall must unregister the Cloud Files sync root');
-requireText(windowsProvider, 'unregister_known_sync_root', 'Windows provider must expose safe uninstall cleanup');
-requireText(windowsProvider, 'fn callback_failure_range(', 'Windows hydration failure acknowledgement must not depend on decoding Drive identity');
-const callbackFailureStart = windowsProvider.indexOf('fn callback_failure_range(');
-const callbackFailureEnd = windowsProvider.indexOf('fn hydrate_request(', callbackFailureStart);
-assert.ok(callbackFailureStart >= 0 && callbackFailureEnd > callbackFailureStart, 'Windows callback failure-range body must be inspectable');
-const callbackFailureBody = windowsProvider.slice(callbackFailureStart, callbackFailureEnd);
-requireText(callbackFailureBody, 'info.FileSize', 'Windows hydration failure acknowledgement must derive a safe range from CfAPI callback metadata');
-requireText(callbackFailureBody, 'align_provider_read_range', 'Windows hydration failure acknowledgement must use the same 4 KiB alignment rules as success');
-requireText(windowsProvider, 'let failure_range = callback_failure_range(', 'Windows fetch callback must prepare failure completion before Drive identity lookup');
-requireText(windowsProvider, '.read_snapshot_versioned(&id, &metadata, offset, take)', 'Windows multi-chunk hydration must pin the original backing-content and pending-write metadata snapshot');
-requireText(windowsProvider, 'VolumeDosName', 'Windows rename callback must normalize CfAPI volume-relative target paths');
-requireText(windowsProvider, 'windows_volume_target_path', 'Windows rename callback must convert volume-relative targets before Drive path resolution');
-requireText(core, 'pub fn windows_volume_target_path(', 'portable tests must cover CfAPI rename target normalization');
-requireText(windowsProvider, '#[cfg(debug_assertions)]\n    if let Some(value) = std::env::var_os("TERARELAY_DRIVE_WINDOWS_PATH")', 'production Windows sync-root path must stay aligned with the Explorer installer target');
-requireText(windowsProvider, 'STATUS_CLOUD_FILE_UNSUCCESSFUL', 'Windows hydration failures must report a Cloud Files status');
-requireText(windowsProvider, 'use std::os::windows::ffi::OsStrExt;', 'Windows CfAPI paths must preserve native Windows UTF-16');
-requireText(windowsProvider, '.encode_wide()', 'Windows CfAPI paths must be encoded losslessly from OsStr');
-rejectText(windowsProvider, 'path.to_string_lossy()', 'Windows CfAPI paths must not use lossy UTF-8 conversion');
-const reparseStart = windowsProvider.indexOf('fn is_reparse_point(');
-const reparseEnd = windowsProvider.indexOf('#[derive(Debug)]\nstruct PlaceholderState', reparseStart);
-assert.ok(reparseStart >= 0 && reparseEnd > reparseStart, 'Windows is_reparse_point body must be inspectable');
-const reparseBody = windowsProvider.slice(reparseStart, reparseEnd);
-requireText(reparseBody, 'std::fs::symlink_metadata(path)', 'Windows reparse-point inspection must examine the path itself without following links');
-rejectText(reparseBody, 'std::fs::metadata(path)', 'Windows reparse-point inspection must not follow links before checking FILE_ATTRIBUTE_REPARSE_POINT');
-requireText(windowsProvider, 'CfGetPlaceholderStateFromAttributeTag', 'Windows traversal must distinguish Cloud Files placeholders from foreign reparse points');
-requireText(windowsProvider, 'CF_PLACEHOLDER_STATE_PLACEHOLDER', 'Windows traversal must require the Cloud Files placeholder state before descending through a reparse directory');
-requireText(windowsProvider, 'fn is_cloud_placeholder(', 'Windows traversal must have an explicit Cloud Files placeholder classifier');
-requireText(windowsProvider, 'if reparse && !is_cloud_placeholder(&path)?', 'Windows local traversal must skip foreign directory reparse points instead of following them');
-const watcherEventStart = windowsProvider.indexOf('fn process_watcher_event(');
-const watcherEventEnd = windowsProvider.indexOf('fn start_watcher(', watcherEventStart);
-assert.ok(watcherEventStart >= 0 && watcherEventEnd > watcherEventStart, 'Windows watcher event body must be inspectable');
-const watcherEventBody = windowsProvider.slice(watcherEventStart, watcherEventEnd);
-requireText(watcherEventBody, 'FILE_ATTRIBUTE_REPARSE_POINT', 'Windows live watcher must inspect reparse points before ingestion');
-requireText(watcherEventBody, '!is_cloud_placeholder(&path)', 'Windows live watcher must ignore foreign reparse points just like reconnect scanning');
-const markSyncStart = windowsProvider.indexOf('fn mark_local_item_in_sync(');
-const markSyncEnd = windowsProvider.indexOf('fn ingest_local_directory(', markSyncStart);
-assert.ok(markSyncStart >= 0 && markSyncEnd > markSyncStart, 'Windows mark_local_item_in_sync body must be inspectable');
-const markSyncBody = windowsProvider.slice(markSyncStart, markSyncEnd);
-requireText(markSyncBody, 'CF_OPEN_FILE_FLAG_WRITE_ACCESS', 'Windows local placeholder conversion/update must request CfAPI write access');
-requireText(windowsProvider, 'fn refresh_remote_file_placeholder(', 'Windows continuity refresh must update existing clean file placeholders after remote content changes');
-const remoteRefreshStart = windowsProvider.indexOf('fn refresh_remote_file_placeholder(');
-const remoteRefreshEnd = windowsProvider.indexOf('fn resolve_parent(', remoteRefreshStart);
-assert.ok(remoteRefreshStart >= 0 && remoteRefreshEnd > remoteRefreshStart, 'Windows remote placeholder refresh body must be inspectable');
-const remoteRefreshBody = windowsProvider.slice(remoteRefreshStart, remoteRefreshEnd);
-requireText(remoteRefreshBody, 'CF_UPDATE_FLAG_VERIFY_IN_SYNC', 'Windows remote refresh must fail safely if a placeholder became locally dirty');
-requireText(remoteRefreshBody, 'CF_UPDATE_FLAG_DEHYDRATE', 'Windows remote refresh must invalidate stale hydrated bytes');
-requireText(remoteRefreshBody, 'CF_OPEN_FILE_FLAG_EXCLUSIVE', 'Windows remote dehydration must use an exclusive CfAPI oplock handle');
-requireText(remoteRefreshBody, 'CF_OPEN_FILE_FLAG_WRITE_ACCESS', 'Windows remote placeholder updates must request write access');
-requireText(windowsProvider, 'refresh_remote_file_placeholder(&destination, item)', 'Windows projection must refresh existing same-identity file placeholders instead of skipping them');
-requireText(windowsProvider, 'WINDOWS_PROJECTION_LEDGER_VERSION', 'Windows reconnect recovery must persist a projection baseline outside the sync root');
-requireText(windowsProvider, 'plan_offline_projection_recovery', 'Windows reconnect recovery must compare local placeholders against the last projected remote state');
-requireText(windowsProvider, 'load_projection_ledger', 'Windows reconnect recovery must load the last successful projection baseline');
-requireText(windowsProvider, 'save_projection_ledger', 'Windows reconciliation must persist the new baseline only after successful projection');
-requireText(windowsProvider, 'load_drive_provider_projection', 'Windows projection recovery state must use TeraRelay local database state, not the sync root');
-requireText(windowsProvider, 'apply_offline_projection_actions', 'Windows reconnect must replay provable offline rename/delete actions before stale placeholder pruning');
-requireText(windowsProvider, 'DriveOfflineProjectionAction::Conflict', 'Windows reconnect must fail closed on ambiguous local/remote divergence');
-rejectText(windowsProvider, 'HashSet<i64>', 'Windows cancellation must not collapse all cancel ranges to a request-key boolean');
+const initialContinuity = continuity.slice(
+  continuity.indexOf('const runInitialContinuity'),
+  continuity.indexOf('const runPeriodicSync'),
+);
+assert.ok(
+  initialContinuity.indexOf('await repairWindowsChannelFolders()')
+    < initialContinuity.indexOf("invoke<unknown>('cmd_drive_sync_metadata')"),
+  'Windows must repair known local folder tombstones before publishing its local manifest',
+);
+assert.ok(
+  initialContinuity.indexOf("invoke<unknown>('cmd_drive_sync_metadata')")
+    < initialContinuity.indexOf('await ensureWindowsImportedLayout(syncResult.source)'),
+  'Windows startup must reconcile remote folder placements before fallback imports',
+);
+const topBar = read('app/src/components/desktop/dashboard/TopBar.tsx');
+requireText(topBar, "import { isWindowsPlatform } from '../../../utils';", 'TopBar must use native platform detection');
+const settingsModal = read('app/src/components/desktop/dashboard/SettingsModal.tsx');
+requireText(settingsModal, "if (os !== 'linux') return;", 'Windows must not show the native Drive autostart control');
+rejectText(settingsModal, 'you sign in to Windows', 'Windows Drive autostart messaging must be removed');
+requireText(topBar, '!isWindowsPlatform && (', 'Windows must not display native Drive controls');
+requireText(topBar, 'onShowMoveModal', 'normal folder move UI must remain available');
+requireText(topBar, 'onDownloadFolder', 'normal folder download UI must remain available');
 
-// Explorer shell integration must ship in both Windows installer formats.
-const explorerClsid = '{3F1DA139-ED78-4BD2-9C96-EBF7981E5E4B}';
-for (const rel of [
-  'app/src-tauri/windows/nsis/explorer-drive.nsh',
-  'app/src-tauri/windows/fragments/explorer-drive.wxs',
-]) {
-  assert.ok(exists(rel), `${rel} must exist for the Explorer navigation integration`);
-}
-const nsisExplorer = read('app/src-tauri/windows/nsis/explorer-drive.nsh');
-const wixExplorer = read('app/src-tauri/windows/fragments/explorer-drive.wxs');
-for (const source of [nsisExplorer, wixExplorer]) {
-  requireText(source, explorerClsid, 'Windows installers must share one stable Explorer namespace CLSID');
-  requireText(source, 'System.IsPinnedToNameSpaceTree', 'Explorer node must be pinned in the navigation pane');
-  requireText(source, 'TargetFolderPath', 'Explorer node must point to the TeraRelay CfAPI sync root');
-  requireText(source, 'TeraRelay Drive', 'Explorer node must target the TeraRelay Drive folder');
-  requireText(source, 'HideDesktopIcons', 'Explorer namespace extension must stay off the desktop');
-}
-requireText(nsisExplorer, 'NSIS_HOOK_POSTINSTALL', 'NSIS installer must register the Explorer namespace after install');
-requireText(nsisExplorer, 'NSIS_HOOK_PREUNINSTALL', 'NSIS uninstaller must remove Explorer namespace state');
-requireText(nsisExplorer, '--unregister-drive-sync-root', 'NSIS full uninstall must invoke Cloud Files unregister cleanup');
-requireText(nsisExplorer, '$UpdateMode', 'NSIS update flow must not unregister the active sync root');
-requireText(nsisExplorer, 'DeleteRegKey', 'NSIS uninstaller must clean namespace registry keys');
-requireText(wixExplorer, 'createAndRemoveOnUninstall', 'MSI registry component must clean itself on uninstall');
-requireText(wixExplorer, 'TeraRelayExplorerNamespace', 'MSI Explorer registry component must have a stable referenced id');
-requireText(wixExplorer, '--unregister-drive-sync-root', 'MSI full uninstall must invoke Cloud Files unregister cleanup');
-requireText(wixExplorer, 'REMOVE=\"ALL\"', 'MSI Cloud Files cleanup must be uninstall-only');
-requireText(wixExplorer, 'NOT UPGRADINGPRODUCTCODE', 'MSI upgrades must preserve the sync-root registration');
-
-
+// Installers only remove the obsolete Explorer shortcut. They never unregister
+// Cloud Files, because unregistering can delete dehydrated placeholder data.
+const nsisExplorer = read('app/src-tauri/windows/nsis/legacy-drive-cleanup.nsh');
+requireText(nsisExplorer, 'NSIS_HOOK_POSTINSTALL', 'NSIS install must clean obsolete Explorer integration');
+requireText(nsisExplorer, 'NSIS_HOOK_PREUNINSTALL', 'NSIS uninstall must clean obsolete Explorer integration');
+requireText(nsisExplorer, 'DeleteRegKey', 'NSIS cleanup must remove only the old Explorer namespace registry key');
+rejectText(nsisExplorer, 'WriteReg', 'NSIS must not recreate the Explorer Drive shortcut');
+rejectText(nsisExplorer, '--unregister-drive-sync-root', 'NSIS must never unregister Cloud Files');
+rejectText(nsisExplorer, 'ExecWait', 'NSIS must not execute the destructive Cloud Files unregister command');
+assert.ok(!exists('app/src-tauri/windows/fragments/explorer-drive.wxs'), 'obsolete WiX Explorer Drive fragment must be removed');
 const rustMain = read('app/src-tauri/src/main.rs');
-requireText(rustMain, '--unregister-drive-sync-root', 'Windows binary must expose uninstall cleanup before Tauri startup');
+requireText(rustMain, '--unregister-drive-sync-root', 'legacy uninstall flag must remain safely recognized');
+rejectText(rustMain, 'unregister_known_sync_root', 'legacy uninstall flag must never unregister the sync root');
 const cargo = read('app/src-tauri/Cargo.toml');
-requireText(cargo, "target_os = \"windows\"", 'Cargo manifest must have Windows-only provider dependencies');
-requireText(cargo, 'windows = {', 'Windows provider must use the windows crate');
-rejectText(cargo.toLowerCase(), 'winfsp', 'Cargo manifest must not add WinFsp');
+requireText(cargo, 'target_os = "windows"', 'Cargo manifest must retain Windows-specific dependencies');
+requireText(cargo, 'windows = {', 'Windows download output must retain the windows crate');
+rejectText(cargo, 'Win32_Storage_CloudFilters', 'Windows Cloud Files API dependency must be removed');
+rejectText(cargo, 'notify = ', 'Windows Drive filesystem watcher dependency must be removed');
+rejectText(cargo.toLowerCase(), 'winfsp', 'Windows must not depend on WinFsp');
 requireText(cargo, 'objc2-file-provider', 'macOS host must use native FileProvider bindings');
 requireText(cargo, 'block2', 'macOS host FileProvider completion handlers must use Objective-C blocks');
 
@@ -366,17 +272,10 @@ rejectText(providerEntitlements, 'com.apple.developer.fileprovider.testing-mode'
 const tauriConfig = JSON.parse(read('app/src-tauri/tauri.conf.json'));
 assert.strictEqual(
   tauriConfig.bundle.windows.nsis.installerHooks,
-  'windows/nsis/explorer-drive.nsh',
-  'Tauri NSIS bundle must install the Explorer namespace hook',
+  'windows/nsis/legacy-drive-cleanup.nsh',
+  'NSIS bundle must retain safe cleanup of the legacy Explorer shortcut',
 );
-assert.ok(
-  tauriConfig.bundle.windows.wix.fragmentPaths.includes('windows/fragments/explorer-drive.wxs'),
-  'Tauri WiX bundle must include the Explorer namespace fragment',
-);
-assert.ok(
-  tauriConfig.bundle.windows.wix.componentRefs.includes('TeraRelayExplorerNamespace'),
-  'Tauri WiX bundle must reference the Explorer namespace registry component',
-);
+assert.ok(!('wix' in tauriConfig.bundle.windows), 'Tauri must not ship the obsolete Windows Explorer Drive WiX fragment');
 assert.strictEqual(
   tauriConfig.build.beforeBundleCommand,
   'node ../scripts/prepare-macos-file-provider.mjs',
@@ -397,11 +296,16 @@ requireText(
 const appEntitlements = read('app/src-tauri/entitlements.plist');
 requireText(appEntitlements, 'group.io.terarelay.drive', 'main macOS app must share the File Provider App Group');
 
-requireText(lib, 'pub mod drive_windows;', 'Rust crate must register Windows native Drive provider');
-requireText(lib, 'pub mod drive_provider_ipc;', 'Rust crate must register macOS File Provider bridge');
-requireText(mount, '"windows-cloud-files"', 'Drive status must identify Windows Cloud Files provider');
+rejectText(lib, 'drive_windows', 'Windows Cloud Files provider must not be compiled or referenced');
+requireText(lib, 'pub mod drive_provider_ipc;', 'macOS File Provider bridge must remain registered');
+requireText(mount, '"unsupported"', 'Windows native Drive must report unsupported');
 requireText(mount, '"macos-file-provider"', 'Drive status must identify macOS File Provider');
-requireText(mount, 'crate::drive_windows::connect(', 'Windows mount command must start the CfAPI provider');
+rejectText(mount, 'crate::drive_windows::connect(', 'Windows must not connect the retired CfAPI provider');
 requireText(mount, 'crate::drive_provider_ipc::start(', 'macOS mount command must start the File Provider bridge');
+const cargoWindows = cargo.slice(cargo.indexOf("[target.'cfg(target_os = \"windows\")'.dependencies]"));
+rejectText(cargoWindows, 'Win32_Storage_CloudFilters', 'Windows Cloud Files API dependency must be removed');
+rejectText(cargoWindows, 'notify = ', 'Windows Drive filesystem watcher dependency must be removed');
+requireText(cargoWindows, 'Win32_System_Threading', 'Windows download staging process checks must retain their required API');
+requireText(cargoWindows, 'Win32_System_Ioctl', 'Windows sparse download staging must retain its required API');
 
 console.log('native-drive platform contract: PASS');

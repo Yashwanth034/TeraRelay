@@ -26,7 +26,8 @@ interface UniversalSearchPanelProps {
 }
 
 function ResultIcon({ result }: { result: UniversalSearchResult }) {
-  const category = getFileCategory(result.file.name);
+  if (result.kind === 'folder') return <FolderClosed className="h-4 w-4" aria-hidden="true" />;
+  const category = getFileCategory(result.file?.name ?? '');
   if (category === 'video') return <Film className="h-4 w-4" aria-hidden="true" />;
   if (category === 'image') return <Image className="h-4 w-4" aria-hidden="true" />;
   if (category === 'audio') return <Music2 className="h-4 w-4" aria-hidden="true" />;
@@ -106,11 +107,15 @@ export function UniversalSearchPanel({
             </div>
             <div className="tr-universal-search__rows">
               {group.results.map(result => {
-                const title = getPremiumFileTitle(result.file);
+                const isFolder = result.kind === 'folder';
+                const title = isFolder ? (result.folderName ?? 'Folder') : getPremiumFileTitle(result.file!);
+                const key = isFolder
+                  ? `${group.channelId ?? 'personal'}:folder:${result.folderId ?? title}`
+                  : `${group.channelId ?? 'personal'}:${result.file?.logical_file_id ?? result.file?.id}`;
                 return (
                   <div
                     className="tr-universal-search__row"
-                    key={`${group.channelId ?? 'personal'}:${result.file.logical_file_id ?? result.file.id}`}
+                    key={key}
                   >
                     <button
                       type="button"
@@ -122,13 +127,13 @@ export function UniversalSearchPanel({
                       <span className="tr-universal-search__row-main">
                         <span className="tr-universal-search__row-title">{title}</span>
                         <span className="tr-universal-search__row-meta">
-                          <span>{getPremiumFileMeta(result.file)}</span>
+                          <span>{isFolder ? 'Folder' : getPremiumFileMeta(result.file!)}</span>
                           {result.folderPath && <><span aria-hidden="true">·</span><span className="tr-universal-search__path">{result.folderPath}</span></>}
                         </span>
                       </span>
-                      <span className="tr-universal-search__row-size">{formatBytes(result.file.size)}</span>
+                      {!isFolder && <span className="tr-universal-search__row-size">{formatBytes(result.file!.size)}</span>}
                     </button>
-                    {onLocate && group.channelId !== null && (
+                    {!isFolder && onLocate && group.channelId !== null && (
                       <button
                         type="button"
                         className="tr-universal-search__action"
@@ -139,7 +144,7 @@ export function UniversalSearchPanel({
                         <MapPin className="h-4 w-4" aria-hidden="true" />
                       </button>
                     )}
-                    {onAddToVersionStack && group.channelId !== null && result.file.logical_file_id && (
+                    {!isFolder && onAddToVersionStack && group.channelId !== null && result.file?.logical_file_id && (
                       <button
                         type="button"
                         className="tr-universal-search__action"

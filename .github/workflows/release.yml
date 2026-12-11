@@ -49,6 +49,7 @@ jobs:
     outputs:
       desktop_matrix: ${{ steps.detect.outputs.desktop_matrix }}
       windows_ready: ${{ steps.detect.outputs.windows_ready }}
+      windows_release_accepted: ${{ steps.detect.outputs.windows_release_accepted }}
       macos_ready: ${{ steps.detect.outputs.macos_ready }}
       ios_ready: ${{ steps.detect.outputs.ios_ready }}
     steps:
@@ -58,6 +59,7 @@ jobs:
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_RELEASE_ACCEPTED: ${{ vars.WINDOWS_RELEASE_ACCEPTED }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
@@ -81,6 +83,16 @@ jobs:
             windows_ready=true
           elif [ -n "${WINDOWS_CERTIFICATE:-}${WINDOWS_CERTIFICATE_PASSWORD:-}" ]; then
             echo "::warning::Windows release skipped because code-signing credentials are incomplete."
+          fi
+
+          windows_release_accepted=false
+          if [ "${WINDOWS_RELEASE_ACCEPTED:-}" = "true" ]; then
+            windows_release_accepted=true
+          fi
+          if [ "$windows_ready" = "true" ] && [ "$windows_release_accepted" != "true" ]; then
+            echo "::notice::Windows release withheld until the documented native Windows acceptance checklist has passed."
+          elif [ "$windows_ready" != "true" ] && [ "$windows_release_accepted" = "true" ]; then
+            echo "::warning::Windows release approval is set, but signing certificate secrets are missing; Windows release remains withheld."
           fi
 
           macos_ready=false
@@ -110,11 +122,12 @@ jobs:
             echo "::warning::iOS release skipped because App Store Connect credentials or IOS_UPDATE_URL are incomplete."
           fi
 
-          desktop_matrix="$(WINDOWS_READY="$windows_ready" MACOS_READY="$macos_ready" python3 - <<'PY'
+          desktop_matrix="$(WINDOWS_READY="$windows_ready" WINDOWS_RELEASE_ACCEPTED="$windows_release_accepted" MACOS_READY="$macos_ready" python3 - <<'PY'
           import json
           import os
 
           windows_ready = os.environ["WINDOWS_READY"] == "true"
+          windows_release_accepted = os.environ["WINDOWS_RELEASE_ACCEPTED"] == "true"
           macos_ready = os.environ["MACOS_READY"] == "true"
           include = [
               {
@@ -150,22 +163,34 @@ jobs:
                   "args": "--config src-tauri/tauri.macos-signing.conf.json --target x86_64-apple-darwin" if macos_ready else "--target x86_64-apple-darwin",
               },
           ]
-          # Public release packages are Linux x64 only until native acceptance
-          # permits Windows/macOS distribution again. Keep CI source tests.
-          include = [target for target in include if target["name"] == "Linux x64"]
-          assert len(include) == 1, "Expected exactly one Linux release target"
+          # Linux remains unconditional. Windows is admitted only after both
+          # trusted code-signing credentials and explicit native acceptance.
+          # macOS remains withheld pending its separate native acceptance.
+          include = [
+              target for target in include
+              if target["name"] == "Linux x64"
+              or (target["name"] == "Windows x64" and windows_ready and windows_release_accepted)
+          ]
+          assert any(target["name"] == "Linux x64" for target in include), "Linux release target must remain enabled"
           print(json.dumps({"include": include}, separators=(",", ":")))
           PY
           )"
 
           echo "windows_ready=$windows_ready" >> "$GITHUB_OUTPUT"
+          echo "windows_release_accepted=$windows_release_accepted" >> "$GITHUB_OUTPUT"
           echo "macos_ready=$macos_ready" >> "$GITHUB_OUTPUT"
           echo "ios_ready=$ios_ready" >> "$GITHUB_OUTPUT"
           echo "desktop_matrix=$desktop_matrix" >> "$GITHUB_OUTPUT"
           {
             echo "### Signed release targets"
-            echo "- Linux x64: ready"
-            echo "- Windows x64: distribution withheld pending native acceptance"
+            echo "- Linux x64: ready (unchanged)"
+            if [ "$windows_ready" = "true" ] && [ "$windows_release_accepted" = "true" ]; then
+              echo "- Windows x64: enabled (trusted signing configured and native acceptance approved)"
+            elif [ "$windows_ready" = "true" ]; then
+              echo "- Windows x64: withheld (set WINDOWS_RELEASE_ACCEPTED=true only after the Windows acceptance plan passes)"
+            else
+              echo "- Windows x64: withheld (WINDOWS_CERTIFICATE and WINDOWS_CERTIFICATE_PASSWORD are required)"
+            fi
             echo "- macOS Apple Silicon/Intel: distribution withheld pending native acceptance"
             echo "- iOS App Store Connect: publishing disabled"
             echo "- Android ARM64: publishing disabled"
@@ -199,6 +224,26 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: test -n "$TAURI_SIGNING_PRIVATE_KEY"
 
+      - name: Validate TeraRelay Telegram application credentials
+        shell: bash
+        env:
+          TERARELAY_TELEGRAM_API_ID: ${{ secrets.TERARELAY_TELEGRAM_API_ID }}
+          TERARELAY_TELEGRAM_API_HASH: ${{ secrets.TERARELAY_TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          api_id = os.environ.get("TERARELAY_TELEGRAM_API_ID", "").strip()
+          api_hash = os.environ.get("TERARELAY_TELEGRAM_API_HASH", "").strip()
+          if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or int(api_id) > 2147483647:
+              raise SystemExit("TERARELAY_TELEGRAM_API_ID is missing or invalid.")
+          if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+              raise SystemExit("TERARELAY_TELEGRAM_API_HASH is missing or invalid.")
+          print("TeraRelay Telegram application credentials are configured.")
+          PY
+
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
@@ -210,6 +255,11 @@ jobs:
           node-version: lts/*
           cache: npm
           cache-dependency-path: app/package-lock.json
+
+      - uses: actions/setup-python@v6
+        if: matrix.platform == 'windows-latest'
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -227,31 +277,22 @@ jobs:
         shell: bash
         run: node scripts/test-native-drive-platforms.cjs
 
-      - name: Configure Windows code signing
-        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true'
+      - name: Configure and validate Windows code signing
+        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true' && needs.release-capabilities.outputs.windows_release_accepted == 'true'
         shell: pwsh
         working-directory: app
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) { throw 'WINDOWS_CERTIFICATE is required' }
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) { throw 'WINDOWS_CERTIFICATE_PASSWORD is required' }
-          $pfxPath = Join-Path $env:RUNNER_TEMP 'terarelay-code-signing.pfx'
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
-          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
-          if (-not $certificate -or [string]::IsNullOrWhiteSpace($certificate.Thumbprint)) { throw 'Windows code-signing certificate import failed' }
-          $config = @{
-            bundle = @{
-              windows = @{
-                certificateThumbprint = $certificate.Thumbprint
-                digestAlgorithm = 'sha256'
-                timestampUrl = 'http://timestamp.digicert.com'
-              }
-            }
-          } | ConvertTo-Json -Depth 5
-          Set-Content -Path 'src-tauri/tauri.windows-signing.conf.json' -Value $config -Encoding utf8
+          $thumbprint = & ../scripts/configure-windows-code-signing.ps1 `
+            -CertificateBase64 $env:WINDOWS_CERTIFICATE `
+            -CertificatePassword $env:WINDOWS_CERTIFICATE_PASSWORD `
+            -ConfigPath 'src-tauri/tauri.windows-signing.conf.json'
+          if ([string]::IsNullOrWhiteSpace($thumbprint)) {
+            throw 'Windows code-signing certificate validation/configuration failed'
+          }
+          "TERARELAY_WINDOWS_SIGNING_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Require macOS Developer ID and notarization credentials
         if: startsWith(matrix.platform, 'macos') && needs.release-capabilities.outputs.macos_ready == 'true'
@@ -381,9 +422,21 @@ jobs:
           TERARELAY_MACOS_SWIFT_TRIPLE: ${{ matrix.swift_triple }}
         run: bash scripts/build-macos-file-provider.sh
 
-      - name: Prepare verified Remote Import helpers
+      - name: Prepare verified Remote Import helpers (Linux/macOS)
+        if: matrix.platform != 'windows-latest'
         shell: bash
         run: python3 scripts/prepare-remote-import-engines.py --target "${{ matrix.helper_target }}"
+
+      - name: Prepare verified Remote Import helpers (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: python scripts/prepare-remote-import-engines.py --target windows-x64
+
+      - name: Authenticode-sign unsigned Remote Import helpers
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        working-directory: app
+        run: ../scripts/sign-windows-helpers.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT
 
       - name: Build and attach desktop bundles
         if: "!startsWith(matrix.platform, 'macos') || needs.release-capabilities.outputs.macos_ready != 'true'"
@@ -393,6 +446,8 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TERARELAY_TELEGRAM_API_ID: ${{ secrets.TERARELAY_TELEGRAM_API_ID }}
+          TERARELAY_TELEGRAM_API_HASH: ${{ secrets.TERARELAY_TELEGRAM_API_HASH }}
           TERARELAY_MACOS_SWIFT_TRIPLE: ${{ matrix.swift_triple }}
         with:
           projectPath: app
@@ -416,6 +471,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TERARELAY_TELEGRAM_API_ID: ${{ secrets.TERARELAY_TELEGRAM_API_ID }}
+          TERARELAY_TELEGRAM_API_HASH: ${{ secrets.TERARELAY_TELEGRAM_API_HASH }}
           TERARELAY_MACOS_SWIFT_TRIPLE: ${{ matrix.swift_triple }}
         with:
           projectPath: app
@@ -463,21 +520,11 @@ jobs:
           print('MACOS-FILE-PROVIDER-SIGNATURE-PASS')
           PY
 
-      - name: Verify Windows Authenticode signatures
-        if: matrix.platform == 'windows-latest' && needs.release-capabilities.outputs.windows_ready == 'true'
+      - name: Verify Windows application, helpers, NSIS installer and RFC 3161 timestamps
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         working-directory: app
-        run: |
-          $bundles = @(Get-ChildItem 'src-tauri/target' -Recurse -File | Where-Object {
-            $_.FullName -match '[\\/]bundle[\\/]' -and @('.exe', '.msi') -contains $_.Extension.ToLowerInvariant()
-          })
-          if ($bundles.Count -eq 0) { throw 'No Windows installer bundles were produced' }
-          foreach ($bundle in $bundles) {
-            $signature = Get-AuthenticodeSignature -FilePath $bundle.FullName
-            if ($signature.Status -ne 'Valid') {
-              throw "Invalid Authenticode signature for $($bundle.FullName): $($signature.Status)"
-            }
-          }
+        run: ../scripts/verify-windows-release-signatures.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT
 
       - name: Attach license and third-party notices
         if: matrix.name == 'Linux x64'

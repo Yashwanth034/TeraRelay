@@ -266,10 +266,6 @@ pub fn cmd_drive_batch_trash_apply(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (&locations, &inodes);
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::drive_windows::refresh() {
-        log::warn!("Drive batch trash committed but Windows refresh failed: {e}");
-    }
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::drive_provider_ipc::signal_changes(&app) {
         log::warn!("Drive batch trash committed but macOS refresh failed: {e}");

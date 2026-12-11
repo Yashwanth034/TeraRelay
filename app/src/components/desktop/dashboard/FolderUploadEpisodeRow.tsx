@@ -1,6 +1,6 @@
 import { AlertCircle, File, Pause, Play, RotateCcw, X } from 'lucide-react';
 import type { QueueItem } from '../../../types';
-import { formatBytes } from '../../../utils';
+import { fileNameFromPath, formatBytes } from '../../../utils';
 
 interface FolderUploadEpisodeRowProps {
     index: number;
@@ -45,7 +45,8 @@ export function FolderUploadEpisodeRow({
     const canResume = item.status === 'paused';
     const canCancel = canPause || item.status === 'paused' || item.status === 'pausing';
     const canRetry = item.status === 'error' || item.status === 'cancelled';
-    const filename = item.uploadGroupRelativePath || item.driveFileName || (item.url || item.path).split('/').pop() || item.path;
+    const filename = item.uploadGroupRelativePath || item.driveFileName || item.uploadName || fileNameFromPath(item.url || item.path);
+    const engineLabel = item.transferEngine === 'tdlib' ? 'TDLib / C++' : item.transferEngine === 'boost' ? 'TeraRelay Boost · MTProto' : null;
     const status = displayStatus(item);
     const transferred = typeof item.uploadedBytes === 'number' ? Math.max(0, item.uploadedBytes) : 0;
     const total = typeof item.totalBytes === 'number' ? Math.max(0, item.totalBytes) : 0;
@@ -73,6 +74,7 @@ export function FolderUploadEpisodeRow({
                     <p className="truncate text-xs font-semibold text-telegram-text" title={filename}>{filename}</p>
                     <p className="mt-0.5 text-[10px] text-telegram-subtext">
                         {total > 0 ? formatBytes(total) : 'Size pending'}
+                        {engineLabel ? ` · ${engineLabel}` : ''}
                         {item.speedBytesPerSec && item.speedBytesPerSec > 0
                             ? ` · ${formatBytes(item.speedBytesPerSec)}/s`
                             : ''}

@@ -59,19 +59,41 @@ interface SyncState {
 }
 
 export function useChannelMediaSettings(folderId: number | null, enabled: boolean) {
-    const [settings, setSettings] = useState<ChannelMediaSettings | null>(null);
+    const [storedSettings, setStoredSettings] = useState<{
+        folderId: number;
+        value: ChannelMediaSettings;
+    } | null>(null);
+    const currentFolderIdRef = useRef(folderId);
+    const requestGenerationRef = useRef(0);
+    currentFolderIdRef.current = folderId;
+
+    const settings = storedSettings?.folderId === folderId ? storedSettings.value : null;
 
     const reload = useCallback(async () => {
-        if (!enabled || folderId === null) {
-            setSettings(null);
+        const requestedFolderId = folderId;
+        const generation = ++requestGenerationRef.current;
+        if (!enabled || requestedFolderId === null) {
+            setStoredSettings(null);
             return null;
         }
         try {
-            const value = await invoke<ChannelMediaSettings>('cmd_get_channel_media_settings', { folderId });
-            setSettings(value);
+            const value = await invoke<ChannelMediaSettings>('cmd_get_channel_media_settings', {
+                folderId: requestedFolderId,
+            });
+            if (
+                generation === requestGenerationRef.current
+                && currentFolderIdRef.current === requestedFolderId
+            ) {
+                setStoredSettings({ folderId: requestedFolderId, value });
+            }
             return value;
         } catch {
-            setSettings(null);
+            if (
+                generation === requestGenerationRef.current
+                && currentFolderIdRef.current === requestedFolderId
+            ) {
+                setStoredSettings(null);
+            }
             return null;
         }
     }, [enabled, folderId]);
@@ -87,12 +109,15 @@ export function useChannelMediaSettings(folderId: number | null, enabled: boolea
 
     const updateSettings = useCallback(async (mode: ChannelMediaMode, autoMatch: boolean) => {
         if (folderId === null) throw new Error('Open a channel before changing poster settings.');
+        const requestedFolderId = folderId;
         const next = await invoke<ChannelMediaSettings>('cmd_update_channel_media_settings', {
-            folderId,
+            folderId: requestedFolderId,
             mode,
             autoMatch,
         });
-        setSettings(next);
+        if (currentFolderIdRef.current === requestedFolderId) {
+            setStoredSettings({ folderId: requestedFolderId, value: next });
+        }
         return next;
     }, [folderId]);
 

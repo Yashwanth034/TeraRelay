@@ -78,6 +78,14 @@ function harness(initialStatus) {
   const stubs = {
     'react': fakeReact,
     '../../../driveMountStatus': statusExports,
+    '../../../utils': { isWindowsPlatform: false },
+    '../../../channelViewSort': {
+      CHANNEL_VIEW_SORTS: ['oldest', 'newest', 'az', 'za', 'yearAsc', 'yearDesc'],
+      CHANNEL_VIEW_SORT_LABELS: {
+        oldest: 'Old to new', newest: 'New to old', az: 'A to Z',
+        za: 'Z to A', yearAsc: 'Year, oldest', yearDesc: 'Year, newest',
+      },
+    },
     '../../../deviceContinuity': continuityExports,
     '../../../driveSyncSignal': syncSignalExports,
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
@@ -139,6 +147,11 @@ function harness(initialStatus) {
       clearInterval: noop,
       addEventListener: (name, fn) => callbacks.set(name, fn),
       removeEventListener: name => callbacks.delete(name),
+    },
+    document: {
+      hidden: false,
+      addEventListener: (name, fn) => callbacks.set('document:' + name, fn),
+      removeEventListener: name => callbacks.delete('document:' + name),
     },
     console: { warn: noop },
   }, { filename: file });
@@ -210,7 +223,7 @@ function harness(initialStatus) {
 }
 
 (async () => {
-  const mounted = { supported: true, mounted: true, native_recovery: true, mount_point: '/synthetic/Drive Mount' };
+  const mounted = { supported: true, mounted: true, mounting: false, native_recovery: true, mount_point: '/synthetic/Drive Mount' };
   // User-requested support diagnostics copy only verified native health, never
   // the personal mount path. Delayed probes and duplicate clicks stay safe.
   const diagnostics = harness({ ...mounted, provider_kind: 'fuse' });
@@ -243,7 +256,7 @@ function harness(initialStatus) {
   assert.equal(diagnostics.diagnosticsButton().props.disabled, false, 'completed copy is retryable');
   diagnostics.cleanup();
 
-  const mountDuringDiagnostics = harness({ supported: true, mounted: false,
+  const mountDuringDiagnostics = harness({ supported: true, mounted: false, mounting: false,
     native_recovery: false, mount_point: null });
   await mountDuringDiagnostics.settle();
   let resolveMountDiagnostics;
@@ -255,14 +268,14 @@ function harness(initialStatus) {
   mountDuringDiagnostics.retryButton().props.onClick();
   assert.equal(mountDuringDiagnostics.mountCalls, 0,
     'manual mount handler must also avoid racing diagnostics');
-  resolveMountDiagnostics({ supported: true, mounted: false, native_recovery: false, mount_point: null });
+  resolveMountDiagnostics({ supported: true, mounted: false, mounting: false, native_recovery: false, mount_point: null });
   await mountDuringDiagnostics.settle();
   assert.match(mountDuringDiagnostics.copied[0], /status: verified/);
   assert.equal(mountDuringDiagnostics.retryButton().props.disabled, false,
     'manual mount is available again after support diagnostic finishes');
   mountDuringDiagnostics.cleanup();
 
-  const unsupportedDiagnostics = harness({ supported: false, mounted: false,
+  const unsupportedDiagnostics = harness({ supported: false, mounted: false, mounting: false,
     native_recovery: false, mount_point: null, provider_kind: 'unsupported' });
   await unsupportedDiagnostics.settle();
   assert.ok(unsupportedDiagnostics.diagnosticsButton(),
@@ -1278,7 +1291,7 @@ function harness(initialStatus) {
   // reports mounted=true and provider_kind='macos-file-provider'. Only that
   // exact provider may be mounted without a path.
   const macosProvider = {
-    supported: true, mounted: true, native_recovery: false,
+    supported: true, mounted: true, mounting: false, native_recovery: false,
     mount_point: null, provider_kind: 'macos-file-provider',
   };
   assert.equal(validate(macosProvider).mounted, true);

@@ -848,6 +848,7 @@ export default function MobileDashboard({ onLogout }: { onLogout?: () => void })
           }
           onClose={() => setDetailsFile(null)}
           onPreview={() => handlePreview(detailsFile)}
+          assumeTeluguAudio={activeFolderId !== null && activeFolderMeta?.role === 'owner'}
         />
       )}
 

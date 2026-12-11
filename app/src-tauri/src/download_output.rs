@@ -18,6 +18,21 @@ struct DestinationStamp {
     file_identity: (u64, u64, i64, i64),
 }
 
+#[cfg(windows)]
+fn validate_destination_filename(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Windows download destination filename is invalid".to_string())?;
+    crate::drive_fs_core::validate_windows_path_component(name)
+        .map_err(|error| format!("Invalid Windows download destination filename: {error}"))
+}
+
+#[cfg(not(windows))]
+fn validate_destination_filename(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 async fn destination_stamp(path: &Path) -> Result<Option<DestinationStamp>, String> {
     let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
@@ -42,6 +57,38 @@ async fn destination_stamp(path: &Path) -> Result<Option<DestinationStamp>, Stri
 }
 
 #[cfg(target_os = "linux")]
+async fn download_stage_process_is_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    match tokio::fs::metadata(format!("/proc/{pid}")).await {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn download_stage_process_is_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) if error.code().0 as u32 == 0x8007_0057 => return false,
+        Err(_) => return true,
+    };
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    let _ = unsafe { CloseHandle(handle) };
+    state != WAIT_OBJECT_0
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn reclaim_crashed_stages(parent: &Path, prefix: &str) -> Result<(), String> {
     let mut entries = tokio::fs::read_dir(parent)
         .await
@@ -66,19 +113,9 @@ async fn reclaim_crashed_stages(parent: &Path, prefix: &str) -> Result<(), Strin
         if pid == 0 {
             continue;
         }
-        let alive = if pid == std::process::id() {
-            true
-        } else {
-            match tokio::fs::metadata(format!("/proc/{pid}")).await {
-                Ok(_) => true,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            }
-        };
-        if alive {
+        if download_stage_process_is_alive(pid).await {
             return Err("This download already has an active output writer. Wait for it to stop before retrying.".to_string());
         }
-        // Only this transfer's private stage is reclaimed. Its destination
-        // and TDLib's confirmed-part cache are never removed.
         tokio::fs::remove_file(entry.path())
             .await
             .map_err(|e| format!("Cannot reclaim interrupted download output: {e}"))?;
@@ -406,6 +443,7 @@ pub struct DownloadOutput {
 impl DownloadOutput {
     pub async fn create(destination: &str, transfer_id: &str) -> Result<Self, String> {
         let destination = PathBuf::from(destination);
+        validate_destination_filename(&destination)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -417,7 +455,7 @@ impl DownloadOutput {
         let identity = serde_json::to_vec(&(destination.to_string_lossy(), transfer_id))
             .map_err(|e| e.to_string())?;
         let prefix = format!(".terarelay-download-{:x}-", Sha256::digest(&identity));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         reclaim_crashed_stages(parent, &prefix).await?;
         for _ in 0..8 {
             let staging = parent.join(format!(
@@ -468,6 +506,7 @@ impl DownloadOutput {
         remote_identity: String,
     ) -> Result<Self, String> {
         let requested = PathBuf::from(destination);
+        validate_destination_filename(&requested)?;
         let parent = requested
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -844,6 +883,30 @@ mod tests {
         assert!(!output.is_region_confirmed(6, 4));
         drop(output);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_download_destination_rejects_reserved_and_unrepresentable_names() {
+        for name in [
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "PRN",
+            "AUX.log",
+            "COM1.txt",
+            "LPT9",
+            "bad:name.txt",
+            "trailing.",
+            "trailing ",
+        ] {
+            let path = PathBuf::from(format!(r"C:\Downloads\{name}"));
+            assert!(
+                validate_destination_filename(&path).is_err(),
+                "invalid Windows download destination was accepted: {name:?}"
+            );
+        }
+        assert!(validate_destination_filename(&PathBuf::from(r"C:\Downloads\movie.mkv")).is_ok());
     }
 
     #[tokio::test]
@@ -1315,7 +1378,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
     async fn reopening_reclaims_only_owned_dead_process_stages() {
         let dir = scratch();

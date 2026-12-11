@@ -127,11 +127,12 @@ pub fn plan_offline_projection_recovery(
                 actions.push(DriveOfflineProjectionAction::Conflict {
                     id: previous.id.clone(),
                 });
-            } else {
-                actions.push(DriveOfflineProjectionAction::Delete {
-                    id: previous.id.clone(),
-                });
             }
+            // A missing local placeholder is not proof of a user deletion.
+            // Cloud Files may omit placeholders while a provider is disconnected,
+            // while hydration/projection is incomplete, or after a failed mount.
+            // Deletions must come from an explicit provider operation, never from
+            // absence during an offline namespace scan.
             continue;
         };
 
@@ -702,118 +703,41 @@ impl DriveFsCore {
     }
 }
 
-pub fn provider_range_covers(
-    cover_offset: u64,
-    cover_length: u64,
-    target_offset: u64,
-    target_length: u64,
-) -> Result<bool, DriveFsError> {
-    let cover_end = cover_offset.checked_add(cover_length).ok_or_else(|| {
-        DriveFsError::InvalidInput("Drive provider cover range overflow".to_string())
-    })?;
-    let target_end = target_offset.checked_add(target_length).ok_or_else(|| {
-        DriveFsError::InvalidInput("Drive provider target range overflow".to_string())
-    })?;
-    Ok(cover_offset <= target_offset && cover_end >= target_end)
-}
-
-pub fn windows_volume_target_path(
-    volume_dos_name: &str,
-    target_path: &str,
-) -> Result<String, DriveFsError> {
-    let volume = volume_dos_name.trim_end_matches(['\\', '/']);
-    let volume_bytes = volume.as_bytes();
-    if volume_bytes.len() != 2 || !volume_bytes[0].is_ascii_alphabetic() || volume_bytes[1] != b':'
+pub fn validate_windows_path_component(component: &str) -> Result<(), DriveFsError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || component.chars().any(|character| character <= '\u{1f}')
+        || component.ends_with([' ', '.'])
+        || component.encode_utf16().count() > 255
     {
         return Err(DriveFsError::InvalidInput(
-            "Windows callback volume name is invalid".to_string(),
-        ));
-    }
-    if target_path.is_empty() || target_path.contains('\0') {
-        return Err(DriveFsError::InvalidInput(
-            "Windows callback target path is invalid".to_string(),
+            "Windows path contains a filename component that cannot be represented".to_string(),
         ));
     }
 
-    let normalized = target_path.replace('/', "\\");
-    // UNC paths and Win32 device namespaces are not relative to this Drive
-    // volume. Prefixing "C:" to them must never turn them into rename targets.
-    if normalized.starts_with("\\\\") {
+    let device_stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    let reserved_device = matches!(
+        device_stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            device_stem.strip_prefix(prefix).unwrap_or_default(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    });
+    if reserved_device {
         return Err(DriveFsError::InvalidInput(
-            "Windows callback target cannot use a UNC or device path".to_string(),
+            "Windows path contains a reserved device filename".to_string(),
         ));
     }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
-        if !bytes[0].eq_ignore_ascii_case(&volume_bytes[0]) {
-            return Err(DriveFsError::AccessDenied(
-                "Windows callback target is on another volume".to_string(),
-            ));
-        }
-        // "C:relative.txt" is drive-current-directory relative, not C:\\rooted.
-        if bytes.get(2) != Some(&b'\\') {
-            return Err(DriveFsError::InvalidInput(
-                "Windows callback target is drive-relative, not absolute".to_string(),
-            ));
-        }
-        return Ok(normalized);
-    }
-    if !normalized.starts_with('\\') {
-        return Err(DriveFsError::InvalidInput(
-            "Windows callback target is not rooted on its volume".to_string(),
-        ));
-    }
-    Ok(format!("{volume}{normalized}"))
-}
-
-pub fn align_provider_read_range(
-    offset: u64,
-    length: u64,
-    file_size: u64,
-    alignment: u64,
-) -> Result<(u64, u64), DriveFsError> {
-    if alignment == 0 {
-        return Err(DriveFsError::InvalidInput(
-            "Drive provider read alignment cannot be zero".to_string(),
-        ));
-    }
-    if offset > file_size {
-        return Err(DriveFsError::InvalidInput(
-            "Drive provider read starts beyond end of file".to_string(),
-        ));
-    }
-    if length == 0 {
-        return Ok((offset, 0));
-    }
-    if offset == file_size {
-        return Err(DriveFsError::InvalidInput(
-            "Drive provider read starts at end of file".to_string(),
-        ));
-    }
-    let requested_end = offset.checked_add(length).ok_or_else(|| {
-        DriveFsError::InvalidInput("Drive provider read range overflow".to_string())
-    })?;
-    let required_end = requested_end.min(file_size);
-    let aligned_start = offset - (offset % alignment);
-    let aligned_end = if required_end == file_size {
-        file_size
-    } else {
-        let remainder = required_end % alignment;
-        if remainder == 0 {
-            required_end
-        } else {
-            required_end
-                .checked_add(alignment - remainder)
-                .ok_or_else(|| {
-                    DriveFsError::InvalidInput("Drive provider aligned range overflow".to_string())
-                })?
-                .min(file_size)
-        }
-    };
-    let aligned_length = aligned_end.checked_sub(aligned_start).ok_or_else(|| {
-        DriveFsError::InvalidInput("Drive provider aligned range is invalid".to_string())
-    })?;
-    Ok((aligned_start, aligned_length))
+    Ok(())
 }
 
 fn valid_provider_identity_value(value: &[u8]) -> bool {
@@ -1788,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_projection_recovery_applies_only_provable_local_rename_or_delete() {
+    fn offline_projection_recovery_never_infers_deletes_from_missing_placeholders() {
         let file = DriveNodeId::File("file-a".to_string());
         let folder = DriveNodeId::Directory("dir-a".to_string());
         let baseline = vec![
@@ -1818,14 +1742,15 @@ mod tests {
 
         assert_eq!(
             plan_offline_projection_recovery(Some(&baseline), &remote, &local),
-            vec![
-                DriveOfflineProjectionAction::Rename {
-                    id: file,
-                    path: vec!["Renamed.txt".to_string()],
-                },
-                DriveOfflineProjectionAction::Delete { id: folder },
-            ]
+            vec![DriveOfflineProjectionAction::Rename {
+                id: file,
+                path: vec!["Renamed.txt".to_string()],
+            }]
         );
+
+        // If projection failed completely, every baseline item is absent
+        // locally. That state must never be interpreted as mass deletion.
+        assert!(plan_offline_projection_recovery(Some(&baseline), &remote, &[]).is_empty());
     }
 
     #[test]
@@ -2961,63 +2886,36 @@ mod tests {
     }
 
     #[test]
-    fn provider_range_coverage_distinguishes_partial_from_full_cancellation() {
-        assert!(provider_range_covers(100, 900, 200, 500).unwrap());
-        assert!(!provider_range_covers(250, 300, 200, 500).unwrap());
-        assert!(!provider_range_covers(100, 400, 200, 500).unwrap());
-        assert!(provider_range_covers(200, 500, 200, 500).unwrap());
-        assert!(provider_range_covers(u64::MAX - 1, 8, 0, 1).is_err());
-    }
-
-    #[test]
-    fn windows_volume_relative_rename_targets_become_absolute_and_stay_on_volume() {
-        assert_eq!(
-            windows_volume_target_path("C:", "\\Users\\Alice\\TeraRelay Drive\\renamed.txt")
-                .unwrap(),
-            "C:\\Users\\Alice\\TeraRelay Drive\\renamed.txt"
-        );
-        assert_eq!(
-            windows_volume_target_path("c:", "C:/Users/Alice/TeraRelay Drive/renamed.txt").unwrap(),
-            "C:\\Users\\Alice\\TeraRelay Drive\\renamed.txt"
-        );
-        assert!(windows_volume_target_path("C:", "D:\\escape.txt").is_err());
-        assert!(windows_volume_target_path("bad", "\\Users\\Alice\\x").is_err());
-        assert!(windows_volume_target_path("C:", "relative\\x").is_err());
-        // Drive-relative paths are resolved against the process's per-drive
-        // current directory, not the supplied volume root.
-        assert!(windows_volume_target_path("C:", "C:relative.txt").is_err());
-        assert!(windows_volume_target_path("C:", "C:").is_err());
-        // Network shares and Win32 device namespaces must never be prefixed
-        // with C: and treated as valid same-volume Cloud Files rename targets.
-        assert!(windows_volume_target_path("C:", r"\\server\share\item.txt").is_err());
-        assert!(windows_volume_target_path("C:", r"\\?\C:\device.txt").is_err());
-    }
-
-    #[test]
-    fn provider_read_range_alignment_expands_to_blocks_and_respects_eof() {
-        assert_eq!(
-            align_provider_read_range(123, 100, 10_000, 4096).unwrap(),
-            (0, 4096)
-        );
-        assert_eq!(
-            align_provider_read_range(4096, 4096, 10_000, 4096).unwrap(),
-            (4096, 4096)
-        );
-        assert_eq!(
-            align_provider_read_range(8192, 4096, 10_000, 4096).unwrap(),
-            (8192, 1808)
-        );
-        assert_eq!(
-            align_provider_read_range(0, 0, 10_000, 4096).unwrap(),
-            (0, 0)
-        );
-    }
-
-    #[test]
-    fn provider_read_range_alignment_rejects_invalid_or_overflowing_ranges() {
-        assert!(align_provider_read_range(0, 1, 10, 0).is_err());
-        assert!(align_provider_read_range(11, 1, 10, 4096).is_err());
-        assert!(align_provider_read_range(u64::MAX - 1, 8, u64::MAX, 4096).is_err());
+    fn windows_path_components_reject_reserved_and_unrepresentable_names() {
+        for invalid in [
+            "bad:name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "NUL.tar.gz",
+            "PRN",
+            "AUX.log",
+            "COM1.txt",
+            "COM9",
+            "LPT1.csv",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹.log",
+        ] {
+            assert!(
+                validate_windows_path_component(invalid).is_err(),
+                "invalid Windows filename component was accepted: {invalid:?}"
+            );
+        }
+        assert!(validate_windows_path_component(&"x".repeat(256)).is_err());
+        assert!(validate_windows_path_component("日本語 – O'Brien (2026) [1080p].mkv").is_ok());
     }
 
     #[test]

@@ -2744,6 +2744,40 @@ mod tests {
     }
 
     #[test]
+    fn channel_view_sort_is_independent_for_each_channel() {
+        let conn = sqlite::open(":memory:").unwrap();
+        crate::db::init_media_metadata_schema(&conn).unwrap();
+
+        assert_eq!(
+            load_channel_settings(&conn, 100).unwrap().view_sort,
+            "oldest"
+        );
+        assert_eq!(
+            load_channel_settings(&conn, 200).unwrap().view_sort,
+            "oldest"
+        );
+
+        save_channel_view_sort(&conn, 100, "newest").unwrap();
+        save_channel_view_sort(&conn, 200, "yearDesc").unwrap();
+
+        assert_eq!(
+            load_channel_settings(&conn, 100).unwrap().view_sort,
+            "newest"
+        );
+        assert_eq!(
+            load_channel_settings(&conn, 200).unwrap().view_sort,
+            "yearDesc"
+        );
+
+        save_channel_view_sort(&conn, 100, "az").unwrap();
+        assert_eq!(load_channel_settings(&conn, 100).unwrap().view_sort, "az");
+        assert_eq!(
+            load_channel_settings(&conn, 200).unwrap().view_sort,
+            "yearDesc"
+        );
+    }
+
+    #[test]
     fn tmdb_configuration_requires_an_owner_channel() {
         let conn = sqlite::open(":memory:").unwrap();
         conn.execute(

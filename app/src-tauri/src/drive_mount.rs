@@ -16,7 +16,7 @@ mod read_lifetime;
 #[cfg(target_os = "linux")]
 #[path = "drive_recovery_scheduler.rs"]
 mod recovery_scheduler;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[path = "drive_safe_mode.rs"]
 pub(crate) mod safe_mode;
 #[cfg(target_os = "linux")]
@@ -36,6 +36,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub struct DriveMountStatus {
     pub supported: bool,
     pub mounted: bool,
+    pub mounting: bool,
     pub native_recovery: bool,
     pub automatic_upload_recovery: bool,
     pub mount_point: Option<String>,
@@ -68,7 +69,7 @@ struct DriveMountInner {
     mounted: AtomicBool,
     mount_point: Mutex<Option<PathBuf>>,
     mounting: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     safe_mount_read_only: AtomicBool,
     native_recovery_running: AtomicBool,
     #[cfg(target_os = "linux")]
@@ -1410,7 +1411,7 @@ impl DriveMountState {
                 mounted: AtomicBool::new(false),
                 mount_point: Mutex::new(None),
                 mounting: AtomicBool::new(false),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 safe_mount_read_only: AtomicBool::new(false),
                 native_recovery_running: AtomicBool::new(false),
                 #[cfg(target_os = "linux")]
@@ -1491,15 +1492,13 @@ impl DriveMountState {
     }
 
     fn status(&self) -> DriveMountStatus {
-        let desktop = cfg!(any(
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "macos"
-        ));
+        // The native Explorer Drive is disabled on Windows. Linux FUSE and
+        // macOS File Provider remain supported independently.
+        let desktop = cfg!(any(target_os = "linux", target_os = "macos"));
         let provider_kind = if cfg!(target_os = "linux") {
             "fuse"
         } else if cfg!(target_os = "windows") {
-            "windows-cloud-files"
+            "unsupported"
         } else if cfg!(target_os = "macos") {
             "macos-file-provider"
         } else {
@@ -1520,6 +1519,7 @@ impl DriveMountState {
         DriveMountStatus {
             supported: desktop,
             mounted,
+            mounting: self.inner.mounting.load(Ordering::SeqCst),
             native_recovery: self.inner.native_recovery_running.load(Ordering::SeqCst),
             automatic_upload_recovery: {
                 #[cfg(target_os = "linux")]
@@ -1589,7 +1589,9 @@ mod desktop {
     use std::os::windows::fs::{FileExt as WindowsFileExt, OpenOptionsExt};
     #[cfg(target_os = "linux")]
     use std::process::Command;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::UNIX_EPOCH;
     #[cfg(target_os = "linux")]
     use std::time::{Instant, SystemTime};
 
@@ -5172,12 +5174,18 @@ mod desktop {
             if end < start {
                 return Ok(Vec::new());
             }
+            let recovery_query = if cfg!(target_os = "windows") {
+                "&invalidateOnError=true"
+            } else {
+                ""
+            };
             let url = format!(
-                "http://127.0.0.1:{}/stream/{}/{}?token={}",
+                "http://127.0.0.1:{}/stream/{}/{}?token={}{}",
                 self.stream_port,
                 file.backing_channel_id,
                 file.first_message_id,
-                urlencoding::encode(&self.stream_token)
+                urlencoding::encode(&self.stream_token),
+                recovery_query
             );
             self.fetch_loopback_range(&url, start, end)
         }
@@ -5321,12 +5329,18 @@ mod desktop {
                         .checked_add(block.ciphertext_size)
                         .and_then(|value| value.checked_sub(1))
                         .ok_or_else(|| "Drive V2 byte range overflow".to_string())?;
+                    let recovery_query = if cfg!(target_os = "windows") {
+                        "&invalidateOnError=true"
+                    } else {
+                        ""
+                    };
                     let url = format!(
-                        "http://127.0.0.1:{}/stream/{}/{}?token={}",
+                        "http://127.0.0.1:{}/stream/{}/{}?token={}{}",
                         self.stream_port,
                         part.backing_channel_id,
                         message_id,
-                        urlencoding::encode(&self.stream_token)
+                        urlencoding::encode(&self.stream_token),
+                        recovery_query
                     );
                     let bytes = self.fetch_loopback_range(&url, block.part_offset, range_end)?;
                     let actual_hash = format!("{:x}", Sha256::digest(&bytes));
@@ -13152,18 +13166,14 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_mount(
-    app_handle: AppHandle,
+    _app_handle: AppHandle,
     state: State<'_, DriveMountState>,
-    db_pool: State<'_, DbConnection>,
-    telegram_state: State<'_, crate::commands::TelegramState>,
+    _db_pool: State<'_, DbConnection>,
+    _telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveMountStatus, String> {
-    let root = crate::drive_windows::connect(
-        &app_handle,
-        state.inner(),
-        db_pool.inner(),
-        telegram_state.inner(),
-    )?;
-    state.mark_provider_connected(Some(root));
+    // Windows Explorer Drive is disabled. Do not connect, reconcile, or
+    // unregister an existing sync root here: unregistration can delete
+    // dehydrated placeholders that still contain the user's only local entry.
     Ok(state.status())
 }
 
@@ -13175,6 +13185,10 @@ pub fn cmd_drive_recover_pending(
     db_pool: State<'_, DbConnection>,
     telegram_state: State<'_, crate::commands::TelegramState>,
 ) -> Result<DriveRecoveryResult, String> {
+    // Pending writes belong to the in-app Telegram-backed folder model, not
+    // the retired Windows Explorer projection. Keep recovery enabled.
+    // Imported fallback entries are initialized separately, only after remote
+    // Drive metadata has been reconciled, so they cannot override real folders.
     let summary = build_drive_fs_core(
         &app_handle,
         state.inner(),
@@ -13182,8 +13196,8 @@ pub fn cmd_drive_recover_pending(
         telegram_state.inner(),
     )?
     .recover_pending()
-    .map_err(|e| e.to_string())?;
-    crate::drive_windows::refresh()?;
+    .map_err(|error| error.to_string())?;
+
     Ok(DriveRecoveryResult {
         recovered: summary.recovered,
         remaining: summary.remaining,
@@ -13194,8 +13208,6 @@ pub fn cmd_drive_recover_pending(
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMountStatus, String> {
-    crate::drive_windows::disconnect();
-    state.mark_provider_disconnected();
     Ok(state.status())
 }
 
@@ -13287,10 +13299,7 @@ pub fn cmd_drive_unmount(state: State<'_, DriveMountState>) -> Result<DriveMount
 pub use desktop::unmount_best_effort;
 
 #[cfg(target_os = "windows")]
-pub fn unmount_best_effort(state: &DriveMountState) {
-    crate::drive_windows::disconnect();
-    state.mark_provider_disconnected();
-}
+pub fn unmount_best_effort(_state: &DriveMountState) {}
 
 #[cfg(target_os = "macos")]
 pub fn unmount_best_effort(state: &DriveMountState) {

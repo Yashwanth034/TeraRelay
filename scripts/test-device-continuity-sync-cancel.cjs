@@ -48,7 +48,7 @@ function harness(pauseCommand = '', pauseIndex = 1, isMobile = true, overrides =
       return overrides[command][index];
     }
     switch (command) {
-      case 'cmd_drive_status': return { supported: false, mounted: false, native_recovery: false, mount_point: null };
+      case 'cmd_drive_status': return { supported: false, mounted: false, mounting: false, native_recovery: false, mount_point: null };
       case 'cmd_drive_get_snapshot': return snapshot;
       case 'cmd_drive_recover_pending': return undefined;
       case 'cmd_drive_sync_metadata': return goodSync;
@@ -91,6 +91,13 @@ function harness(pauseCommand = '', pauseIndex = 1, isMobile = true, overrides =
     window: {
       setInterval: callback => { intervals.push(callback); return intervals.length; },
       clearInterval: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    document: {
+      hidden: false,
       addEventListener: () => {},
       removeEventListener: () => {},
     },

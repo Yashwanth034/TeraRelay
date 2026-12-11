@@ -1,12 +1,20 @@
-name: Linux CI
+name: Desktop CI (Linux + Windows)
 
 on:
   workflow_dispatch:
     inputs:
       source_only:
-        description: Run source and test-only CI without building installers (default)
+        description: Build preview installer(s); set true for source/tests only
         type: boolean
-        default: true
+        default: false
+      windows_only:
+        description: Build only the Windows x64 preview installer; skip the Linux desktop bundle
+        type: boolean
+        default: false
+      signed_windows_preview:
+        description: Build a signed Windows QA installer using WINDOWS_CERTIFICATE secrets (requires them to be configured)
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -67,6 +75,7 @@ jobs:
         run: |
           node scripts/test-rar-preview-failclosed.cjs
           node scripts/test-app-updater.cjs
+          node scripts/test-windows-release-contract.cjs
 
       - name: Frontend unit tests
         run: npm test
@@ -315,18 +324,10 @@ jobs:
         run: cargo audit --file Cargo.lock
 
   native-host-tests:
-    if: ${{ false }}
-    name: Native Rust tests / ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-          - name: macOS ARM64
-            os: macos-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.source_only == false }}
+    name: Native Windows Rust tests
+    runs-on: windows-latest
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: app
@@ -339,25 +340,48 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
-          key: native-host-tests-${{ matrix.name }}
+          key: native-host-tests-windows-x64
 
       - name: Ensure FFmpeg and ffprobe for native media regressions
-        shell: bash
+        shell: pwsh
         run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            if [[ "${{ runner.os }}" == "Windows" ]]; then
-              choco install ffmpeg --yes --no-progress
-            else
-              brew install ffmpeg
-            fi
-          fi
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+          }
           ffmpeg -version
           ffprobe -version
+
+      - name: Parse Windows release PowerShell scripts
+        shell: pwsh
+        run: |
+          $scripts = @(
+            '../scripts/configure-windows-code-signing.ps1',
+            '../scripts/sign-windows-helpers.ps1',
+            '../scripts/verify-windows-release-signatures.ps1'
+          )
+          foreach ($script in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $script),
+              [ref]$tokens,
+              [ref]$parseErrors
+            ) | Out-Null
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Error $_ }
+              throw "PowerShell parse failed: $script"
+            }
+            Write-Host "PowerShell syntax OK: $script"
+          }
 
       - name: Install frontend dependencies
         run: npm ci
@@ -365,42 +389,38 @@ jobs:
       - name: Build frontend assets for Tauri test compilation
         run: npm run build
 
-      - name: Diagnose native filesystem contracts before the full test suite
+      - name: Diagnose Windows download and filesystem contracts
         working-directory: app/src-tauri
-        shell: bash
         env:
           CARGO_BUILD_JOBS: "2"
-          # macOS defaults TMPDIR to /var/folders, where /var itself is a
-          # symlink. Safety tests intentionally refuse symlinked ancestors.
-          # The runner's isolated, symlink-free temp root is suitable for QA.
           TMPDIR: ${{ runner.temp }}
-        run: |
-          if [[ "${{ matrix.name }}" == "Windows x64" ]]; then
-            cargo test --locked --lib download_output::tests::resumable_rechecks_saved_bytes_and_keeps_other_source_separate -- --exact --nocapture --test-threads=1
-          else
-            cargo test --locked --lib cache_cleanup::tests::prune_below_budget_does_not_sort_or_evict_unchanged_entries -- --exact --nocapture --test-threads=1
-          fi
+        run: cargo test --locked --lib download_output::tests::resumable_rechecks_saved_bytes_and_keeps_other_source_separate -- --exact --nocapture --test-threads=1
 
-      - name: Test native Rust backend on the actual host operating system
+      - name: Test native Rust backend on Windows
         working-directory: app/src-tauri
         env:
           CARGO_BUILD_JOBS: "2"
           TMPDIR: ${{ runner.temp }}
         run: cargo test --locked -- --test-threads=1
 
+      - name: Strict Windows-target Clippy
+        working-directory: app/src-tauri
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # Windows builds share POSIX-only modules whose unused paths are expected.
+        # Linux retains the strict dead-code check across all targets.
+        run: cargo clippy --locked --all-targets -- -D warnings -A dead_code
+
   desktop:
-    if: ${{ !inputs.source_only }}
-    name: Desktop package / ${{ matrix.name }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only == false }}
+    needs: [source, native-host-tests]
+    name: Desktop preview package / ${{ matrix.target }} x64
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Linux x64
-            os: ubuntu-22.04
-            args: ""
-            artifact: terarelay-linux-x64
+        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows_only == true && '["windows"]' || '["linux","windows"]') }}
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target == 'windows' && 'windows-latest' || 'ubuntu-22.04' }}
     defaults:
       run:
         working-directory: app
@@ -412,12 +432,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            xdg-utils
+          sudo apt-get install -y             libwebkit2gtk-4.1-dev             libayatana-appindicator3-dev             librsvg2-dev             patchelf             xdg-utils
 
       - uses: actions/setup-node@v7
         with:
@@ -425,46 +440,109 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.12"
 
-      - name: Install macOS Rust targets
-        if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
-          key: desktop-${{ matrix.artifact }}
+          key: desktop-${{ matrix.target }}-x64
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build macOS File Provider against minimum OS
-        if: runner.os == 'macOS'
-        working-directory: .
-        env:
-          APPLE_SIGNING_IDENTITY: "-"
-          TERARELAY_MACOS_SWIFT_TRIPLE: ${{ matrix.name == 'macOS Intel' && 'x86_64-apple-macosx12.0' || 'arm64-apple-macosx12.0' }}
-        run: bash scripts/build-macos-file-provider.sh
-
-      - name: Configure CI bundles without release updater artifacts
+      - name: Prepare checksum-verified Linux Remote Import helpers
+        if: runner.os == 'Linux'
         shell: bash
+        run: python3 ../scripts/prepare-remote-import-engines.py --target ${{ matrix.target }}-x64
+
+      - name: Configure signed Windows QA preview
+        if: runner.os == 'Windows' && inputs.signed_windows_preview == true
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            throw 'Signed Windows preview requested, but WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD are not configured.'
+          }
+          $thumbprint = & ../scripts/configure-windows-code-signing.ps1 `
+            -CertificateBase64 $env:WINDOWS_CERTIFICATE `
+            -CertificatePassword $env:WINDOWS_CERTIFICATE_PASSWORD `
+            -ConfigPath 'src-tauri/tauri.windows-preview-signing.conf.json' `
+            -PreviewOnly
+          if ([string]::IsNullOrWhiteSpace($thumbprint)) { throw 'Windows preview signing certificate validation failed.' }
+          "TERARELAY_WINDOWS_SIGNING_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare checksum-verified Windows Remote Import helpers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python ../scripts/prepare-remote-import-engines.py --target ${{ matrix.target }}-x64
+
+      - name: Authenticode-sign Windows QA helpers
+        if: runner.os == 'Windows' && inputs.signed_windows_preview == true
+        shell: pwsh
+        run: ../scripts/sign-windows-helpers.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT
+
+      - name: Configure Linux preview bundles without release updater artifacts
+        if: runner.os == 'Linux'
         run: |
           node -e "require('fs').writeFileSync('src-tauri/tauri.ci.conf.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}))"
 
-      - name: Build distributable desktop bundles
-        env:
-          APPLE_SIGNING_IDENTITY: "-"
-          TERARELAY_MACOS_SWIFT_TRIPLE: ${{ matrix.name == 'macOS Intel' && 'x86_64-apple-macosx12.0' || 'arm64-apple-macosx12.0' }}
-        run: npm run tauri -- build --ci --config src-tauri/tauri.ci.conf.json ${{ matrix.args }}
+      - name: Configure Windows preview as a per-user NSIS-only installer
+        if: runner.os == 'Windows'
+        run: |
+          node -e "require('fs').writeFileSync('src-tauri/tauri.ci.conf.json', JSON.stringify({bundle:{createUpdaterArtifacts:false,targets:['nsis'],windows:{nsis:{installMode:'currentUser'}}}}))"
 
-      - name: Upload desktop bundles
+      - name: Build Linux and unsigned Windows preview bundles
+        if: runner.os != 'Windows' || inputs.signed_windows_preview != true
+        run: npm run tauri -- build --ci --config src-tauri/tauri.ci.conf.json
+
+      - name: Build signed Windows QA preview bundle
+        if: runner.os == 'Windows' && inputs.signed_windows_preview == true
+        run: npm run tauri -- build --ci --config src-tauri/tauri.windows-preview-signing.conf.json
+
+      - name: Verify unsigned Windows preview installer is clearly test-only
+        if: runner.os == 'Windows' && inputs.signed_windows_preview != true
+        shell: pwsh
+        run: |
+          $nsis = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          $msi = @(Get-ChildItem 'src-tauri/target/release/bundle/msi' -Filter '*.msi' -File -ErrorAction SilentlyContinue)
+          if ($nsis.Count -ne 1) { throw "Expected exactly one per-user NSIS preview installer; found $($nsis.Count)" }
+          if ($msi.Count -ne 0) { throw 'Windows MSI output is disabled until a per-user WiX installation template is implemented and verified' }
+          foreach ($installer in $nsis) {
+            if ($installer.Length -le 0) { throw "Empty installer: $($installer.FullName)" }
+            $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
+            if ($signature.Status -ne 'NotSigned') {
+              throw "Unsigned preview expected, but $($installer.Name) has Authenticode status $($signature.Status)"
+            }
+            Write-Host "$($installer.Name): $($installer.Length) bytes; UNSIGNED INTERNAL PREVIEW ONLY"
+          }
+          @'
+          TeraRelay Windows preview — UNSIGNED
+
+          This is an internal QA artifact, not a public release. Windows SmartScreen
+          or Smart App Control may block or warn about it because it is unsigned.
+          Do not disable Windows security. Do not distribute this preview to end users.
+          The public Windows release must be signed and verified by the release workflow.
+          '@ | Set-Content -Path 'src-tauri/target/release/bundle/nsis/WINDOWS-PREVIEW-ONLY.txt' -Encoding utf8
+
+      - name: Verify signed Windows QA preview and all executable signatures
+        if: runner.os == 'Windows' && inputs.signed_windows_preview == true
+        shell: pwsh
+        run: ../scripts/verify-windows-release-signatures.ps1 -CertificateThumbprint $env:TERARELAY_WINDOWS_SIGNING_THUMBPRINT
+
+      - name: Upload desktop preview bundles
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
+          name: terarelay-${{ matrix.target }}-x64-preview
           if-no-files-found: error
+          retention-days: 14
           path: app/src-tauri/target/**/release/bundle/**/*
-
   android:
     if: ${{ false }}
     name: Android ARM64 build

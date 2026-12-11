@@ -2441,6 +2441,7 @@ pub async fn cmd_upload_file(
     source_identity: Option<String>,
     upload_name: Option<String>,
     folder_upload_root: Option<String>,
+    drive_folder_directory_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
     tdlib_state: State<'_, crate::tdlib_fast::TdlibFastState>,
@@ -2493,6 +2494,7 @@ pub async fn cmd_upload_file(
         source_identity,
         upload_name,
         folder_upload_root,
+        drive_folder_directory_id,
         app_handle,
         state,
         tdlib_state,
@@ -2537,6 +2539,7 @@ async fn cmd_upload_file_inner(
     source_identity: Option<String>,
     upload_name: Option<String>,
     folder_upload_root: Option<String>,
+    drive_folder_directory_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: State<'_, TelegramState>,
     tdlib_state: State<'_, crate::tdlib_fast::TdlibFastState>,
@@ -3325,7 +3328,15 @@ async fn cmd_upload_file_inner(
         // savepoint; a partial local publication must not be acknowledged.
         let visible_entry = {
             let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
-            crate::commands::drive_metadata::publish_completed_upload_to_drive(&conn, &manifest)
+            if let Some(directory_id) = drive_folder_directory_id.as_deref() {
+                crate::commands::drive_metadata::publish_completed_upload_to_drive_in_directory(
+                    &conn,
+                    &manifest,
+                    directory_id,
+                )
+            } else {
+                crate::commands::drive_metadata::publish_completed_upload_to_drive(&conn, &manifest)
+            }
         }
         .map_err(|error| format!(
             "Telegram accepted the uploaded file, but local Drive indexing failed: {error}. Retry to recover the upload without losing its remote chunks."
@@ -3975,6 +3986,7 @@ pub async fn initiate_upload(
         folder_id,
         transfer_id,
         transfer_engine,
+        None,
         None,
         None,
         None,
@@ -7826,6 +7838,17 @@ async fn get_files_from_telegram(
                     let conn = db_pool.lock().map_err(|_| "DB poisoned".to_string())?;
                     match crate::commands::logical_files::persist_manifest(&conn, &manifest) {
                         Ok(()) => {
+                            if let Err(error) =
+                                crate::commands::drive_metadata::ensure_imported_layout_for_file(
+                                    &conn,
+                                    &manifest.file_id,
+                                )
+                            {
+                                log::warn!(
+                                    "Could not reconcile folder placement for {}: {error}",
+                                    manifest.file_id,
+                                );
+                            }
                             active_remote_manifest_ids.insert(manifest.file_id);
                         }
                         Err(error) => log::warn!(
@@ -8046,7 +8069,10 @@ pub async fn cmd_search_global(
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UniversalSearchResult {
-    file: FileMetadata,
+    kind: String,
+    file: Option<FileMetadata>,
+    folder_id: Option<String>,
+    folder_name: Option<String>,
     channel_id: Option<i64>,
     channel_name: String,
     folder_path: Option<String>,
@@ -8102,6 +8128,18 @@ fn parse_universal_search_cache_key(key: &str) -> Option<Option<i64>> {
             folder_id.parse::<i64>().ok().map(Some)
         }
         _ => None,
+    }
+}
+
+fn universal_search_result_channel_id(
+    listing_folder_id: Option<i64>,
+    file_folder_id: Option<i64>,
+    use_listing_scope: bool,
+) -> Option<i64> {
+    if use_listing_scope {
+        listing_folder_id
+    } else {
+        file_folder_id
     }
 }
 
@@ -8207,7 +8245,15 @@ fn universal_search_cached_results(
             {
                 continue;
             }
-            let channel_id = file.folder_id;
+            // Windows shared-channel listings are cached under their negative
+            // view ID, while each Telegram file still carries the positive
+            // physical storage-channel ID. Locate must return the selected
+            // listing scope so the UI reopens the same shared view.
+            let channel_id = universal_search_result_channel_id(
+                key_folder,
+                file.folder_id,
+                cfg!(target_os = "windows"),
+            );
             let channel_name = match channel_id {
                 Some(id) => channel_names
                     .get(&id)
@@ -8222,15 +8268,81 @@ fn universal_search_cached_results(
                 .or_else(|| paths.get(&file.id.to_string()).cloned());
             if universal_search_matches(&file, folder_path.as_deref(), &channel_name, query) {
                 results.push(UniversalSearchResult {
-                    file,
+                    kind: "file".to_string(),
+                    file: Some(file),
+                    folder_id: None,
+                    folder_name: None,
                     channel_id,
-                    channel_name,
+                    channel_name: channel_name.clone(),
                     folder_path,
                     source: "cache",
                 });
             }
         }
     }
+
+    // Also match folder names (so searching "Game of Thrones" shows the folder,
+    // not random files inside it). Best-effort: skip if drive tables are absent.
+    if let Ok(mut folder_stmt) = conn.prepare(
+        "SELECT d.id, d.name, d.parent_id, d.backing_logical_channel_id, lc.name AS channel_name, lc.backing_channel_id
+         FROM drive_directories d
+         LEFT JOIN logical_channels lc ON lc.logical_id = d.backing_logical_channel_id
+         WHERE d.trashed_at IS NULL",
+    ) {
+        type DirRow = (String, Option<String>, Option<String>, Option<String>, Option<i64>);
+        let mut dirs: HashMap<String, DirRow> = HashMap::new();
+        while folder_stmt.next().unwrap_or(sqlite::State::Done) == sqlite::State::Row {
+            let id = match folder_stmt.read::<String, _>("id") { Ok(v) => v, Err(_) => continue };
+            let name = match folder_stmt.read::<String, _>("name") { Ok(v) => v, Err(_) => continue };
+            let parent_id = folder_stmt.read::<Option<String>, _>("parent_id").ok().flatten();
+            let backing_logical = folder_stmt.read::<Option<String>, _>("backing_logical_channel_id").ok().flatten();
+            let ch_name = folder_stmt.read::<Option<String>, _>("channel_name").ok().flatten();
+            let backing_channel_id = folder_stmt.read::<Option<i64>, _>("backing_channel_id").ok().flatten();
+            dirs.insert(id, (name, parent_id, backing_logical.or(ch_name), None, backing_channel_id));
+        }
+        drop(folder_stmt);
+        let dir_names: HashMap<String, String> = dirs.iter().map(|(id,(name,_,_,_,_))| (id.clone(), name.clone())).collect();
+        let dir_parents: HashMap<String, Option<String>> = dirs.iter().map(|(id,(_,p,_,_,_))| (id.clone(), p.clone())).collect();
+        let mut dir_paths: HashMap<String, String> = HashMap::new();
+        for id in dir_names.keys() {
+            let mut parts: Vec<String> = Vec::new();
+            let mut cur = Some(id.clone());
+            let mut guard = 0;
+            while let Some(c) = cur {
+                if guard > 64 { break; }
+                guard += 1;
+                if let Some(n) = dir_names.get(&c) { parts.push(n.clone()); }
+                cur = dir_parents.get(&c).cloned().flatten();
+            }
+            parts.reverse();
+            dir_paths.insert(id.clone(), parts.join(" / "));
+        }
+        let needle = query.trim().to_lowercase();
+        for (id, (name, _parent, _logical, _x, backing_channel_id)) in &dirs {
+            let path = dir_paths.get(id).cloned();
+            let name_match = name.to_lowercase().contains(&needle);
+            let path_match = path.as_deref().unwrap_or("").to_lowercase().contains(&needle);
+            if !name_match && !path_match { continue; }
+            let channel_id = *backing_channel_id;
+            if channel_id.is_some_and(|cid| !known_folders.contains(&cid)) && channel_id.is_some() {
+                continue;
+            }
+            let channel_name = channel_id
+                .and_then(|cid| channel_names.get(&cid).cloned())
+                .unwrap_or_else(|| "TeraRelay folder".to_string());
+            results.push(UniversalSearchResult {
+                kind: "folder".to_string(),
+                file: None,
+                folder_id: Some(id.clone()),
+                folder_name: Some(name.clone()),
+                channel_id,
+                channel_name,
+                folder_path: path,
+                source: "cache",
+            });
+        }
+    }
+
     Ok(results)
 }
 
@@ -8239,19 +8351,28 @@ fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<Universal
     let mut deduped = Vec::new();
     for result in results {
         let channel = result.channel_id.unwrap_or_default();
-        let logical_id = result.file.logical_file_id.clone();
-        let identity = logical_id
-            .clone()
-            .unwrap_or_else(|| result.file.id.to_string());
+        if result.kind == "folder" {
+            let Some(folder_id) = result.folder_id.clone() else {
+                continue;
+            };
+            let key = format!("folder:{channel}:{folder_id}");
+            if !seen.insert(key) {
+                continue;
+            }
+            deduped.push(result);
+            continue;
+        }
+        let Some(file) = result.file.as_ref() else {
+            continue;
+        };
+        let logical_id = file.logical_file_id.clone();
+        let identity = logical_id.clone().unwrap_or_else(|| file.id.to_string());
         let id_key = format!("id:{channel}:{identity}");
         // A cached copy carries a stable logical ID while the same Telegram
         // message from live search only has its message ID. Only a result
         // without a logical ID checks the content key, so distinct cached files
         // that happen to share a name/size are never collapsed.
-        let content_key = format!(
-            "content:{channel}:{}:{}",
-            result.file.name, result.file.size
-        );
+        let content_key = format!("content:{channel}:{}:{}", file.name, file.size);
         if seen.contains(&id_key) || (logical_id.is_none() && seen.contains(&content_key)) {
             continue;
         }
@@ -9074,9 +9195,17 @@ mod folder_upload_manifest_tests {
         std::fs::write(&inside_file, b"episode").unwrap();
         std::fs::write(&outside_file, b"outside").unwrap();
 
-        let root_path = root.to_string_lossy().into_owned();
-        let inside_path = inside_file.to_string_lossy().into_owned();
-        let outside_path = outside_file.to_string_lossy().into_owned();
+        let root_path = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let inside_path = inside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let outside_path = outside_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         validate_folder_upload_source(&inside_path, &root_path)
             .await
@@ -11058,6 +11187,7 @@ pub async fn cmd_upload_from_url(
         None,
         Some(file_name),
         None,
+        None,
         app_handle.clone(),
         state,
         tdlib_state,
@@ -11685,7 +11815,10 @@ mod universal_search_tests {
         let mut file = file_with_id(id, "result.mkv");
         file.logical_file_id = Some(identity.to_string());
         UniversalSearchResult {
-            file,
+            kind: "file".to_string(),
+            file: Some(file),
+            folder_id: None,
+            folder_name: None,
             channel_id: Some(7),
             channel_name: "Movies".to_string(),
             folder_path: None,
@@ -11772,6 +11905,26 @@ mod universal_search_tests {
     }
 
     #[test]
+    fn windows_universal_search_preserves_shared_view_channel_identity() {
+        assert_eq!(
+            universal_search_result_channel_id(Some(-42), Some(42), true),
+            Some(-42),
+        );
+        assert_eq!(
+            universal_search_result_channel_id(Some(42), Some(42), true),
+            Some(42),
+        );
+    }
+
+    #[test]
+    fn non_windows_universal_search_keeps_existing_file_channel_identity() {
+        assert_eq!(
+            universal_search_result_channel_id(Some(-42), Some(42), false),
+            Some(42),
+        );
+    }
+
+    #[test]
     fn universal_search_cached_results_only_include_current_terarelay_folders() {
         let db = universal_search_test_db();
         {
@@ -11809,7 +11962,7 @@ mod universal_search_tests {
         let results = universal_search_cached_results(&db, Some(1001), "avatar").unwrap();
         let names = results
             .iter()
-            .map(|result| result.file.name.as_str())
+            .filter_map(|result| result.file.as_ref().map(|f| f.name.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(
             names,
@@ -11902,7 +12055,9 @@ mod universal_search_tests {
     fn universal_search_finalize_drops_live_duplicate_of_cached_file() {
         let cached = result(1, "logical-a", "cache");
         let mut live = result(1, "unused", "telegram");
-        live.file.logical_file_id = None;
+        if let Some(file) = live.file.as_mut() {
+            file.logical_file_id = None;
+        }
         let other = result(2, "logical-b", "telegram");
         let finalized = universal_search_finalize(vec![cached, live, other]);
         assert_eq!(finalized.len(), 2);

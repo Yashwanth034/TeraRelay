@@ -64,6 +64,11 @@ function makeHarness(status, mount) {
     addEventListener: (event, fn) => events.set(event, fn),
     removeEventListener: event => events.delete(event),
   };
+  const fakeDocument = {
+    hidden: false,
+    addEventListener: (event, fn) => events.set('document:' + event, fn),
+    removeEventListener: event => events.delete('document:' + event),
+  };
   const exports = {};
   const fakeRequire = name => {
     if (name === 'react') return fakeReact;
@@ -76,7 +81,7 @@ function makeHarness(status, mount) {
     }) };
     throw new Error('Unexpected dependency: ' + name);
   };
-  vm.runInNewContext(compiled, { exports, require: fakeRequire, window: fakeWindow, console: { warn() {} } }, { filename: hookPath });
+  vm.runInNewContext(compiled, { exports, require: fakeRequire, window: fakeWindow, document: fakeDocument, console: { warn() {} } }, { filename: hookPath });
   exports.useDeviceContinuity({ authenticated: true, authResolved: true, isMobile: false });
   assert.equal(effects.length, 2, 'native recovery and metadata sync are separate effects');
   const cleanup = effects[0]();
@@ -96,14 +101,14 @@ function makeHarness(status, mount) {
 }
 
 (async () => {
-  const missing = { supported: true, mounted: false, native_recovery: false, mount_point: null };
+  const missing = { supported: true, mounted: false, mounting: false, native_recovery: false, mount_point: null };
   const mounted = { ...missing, mounted: true, mount_point: '/synthetic/Drive Mount' };
   const nativeRecovering = { ...missing, native_recovery: true };
   // Rust macOS cmd_drive_mount intentionally uses
   // mark_provider_connected(None). Mounted without mount_point is valid only
   // when the native provider kind is macos-file-provider.
   const macosProvider = {
-    supported: true, mounted: true, native_recovery: false,
+    supported: true, mounted: true, mounting: false, native_recovery: false,
     mount_point: null, provider_kind: 'macos-file-provider',
   };
   const macosMounted = makeHarness(macosProvider);
@@ -228,7 +233,7 @@ function makeHarness(status, mount) {
   probe.cleanup();
 
   const unsupported = {
-    supported: false, mounted: false, native_recovery: false, mount_point: null,
+    supported: false, mounted: false, mounting: false, native_recovery: false, mount_point: null,
   };
   const unsupportedAfterBadProbe = makeHarness({ ...mounted, mount_point: null });
   await unsupportedAfterBadProbe.settle();

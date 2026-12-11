@@ -23,6 +23,7 @@ import { open } from '@tauri-apps/plugin-shell';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { toast } from 'sonner';
 import { useEffect, useRef, useState } from 'react';
+import { isWindowsPlatform } from '../../../utils';
 import { CHANNEL_VIEW_SORTS, CHANNEL_VIEW_SORT_LABELS, type ChannelViewSort } from '../../../channelViewSort';
 import { validateNativeDriveMountStatus, type NativeDriveMountStatus } from '../../../driveMountStatus';
 import { validateDriveSyncResult, validateDriveSnapshot } from '../../../deviceContinuity';
@@ -114,6 +115,7 @@ export function TopBar({
     const driveStatusEpochRef = useRef(0);
 
     useEffect(() => {
+        if (isWindowsPlatform) return;
         ++driveMountLifecycleRef.current;
         let disposed = false;
         let inFlight = false;
@@ -163,7 +165,7 @@ export function TopBar({
     const canSyncDrive = Boolean(!driveStatusError && (mountedDrivePath || pathlessMacosDrive));
     // Retry only by explicit user request; never race a native recovery worker.
     const canRetryDrive = Boolean(driveStatus?.supported && !driveStatus?.mounted
-        && !driveStatus?.native_recovery && !driveStatusError);
+        && !driveStatus?.mounting && !driveStatus?.native_recovery && !driveStatusError);
     const canRecheckDrive = driveStatusError || Boolean(driveStatus?.supported
         && driveStatus?.native_recovery && !driveStatus?.mounted);
     const driveTone = driveStatusError ? 'danger' : driveStatus?.mounted ? 'success' : 'warning';
@@ -172,7 +174,8 @@ export function TopBar({
         : !driveStatus ? 'Checking…'
             : !driveStatus.supported ? 'Unsupported'
                 : driveStatus.mounted ? 'Mounted'
-                    : driveStatus.native_recovery ? 'Recovering…' : 'Not mounted';
+                    : driveStatus.mounting ? 'Connecting…'
+                        : driveStatus.native_recovery ? 'Recovering…' : 'Not mounted';
 
     const recheckNativeDriveStatus = async () => {
         if (!canRecheckDrive || driveStatusRetryInFlightRef.current || drivePathActionInFlightRef.current) return;
@@ -223,6 +226,10 @@ export function TopBar({
             }
             if (!liveStatus.supported) {
                 toast.warning('Native Drive mounting is not supported on this device.');
+                return;
+            }
+            if (liveStatus.mounting) {
+                toast.info('TeraRelay Drive is already connecting.');
                 return;
             }
             if (liveStatus.native_recovery) {
@@ -355,12 +362,13 @@ export function TopBar({
             setDriveStatus(status);
             setDriveStatusError(false);
             verified = true;
-            const allowedProviderKinds = ['fuse', 'windows-cloud-files', 'macos-file-provider', 'unsupported'];
+            const allowedProviderKinds = ['fuse', 'macos-file-provider', 'unsupported'];
             const provider = status.provider_kind && allowedProviderKinds.includes(status.provider_kind)
                 ? status.provider_kind : 'unrecognized';
             report = ['TeraRelay Drive diagnostics', 'status: verified',
                 `provider: ${provider}`, `supported: ${status.supported}`,
-                `mounted: ${status.mounted}`, `native_recovery: ${status.native_recovery}`,
+                `mounted: ${status.mounted}`, `mounting: ${status.mounting}`,
+                `native_recovery: ${status.native_recovery}`,
             ].join('\n');
         } catch {
             if (lifecycle !== driveMountLifecycleRef.current || epoch !== driveStatusEpochRef.current) {
@@ -629,6 +637,8 @@ export function TopBar({
             )}
 
             <div className="flex-1 flex items-center justify-end gap-2 min-w-0">
+                {!isWindowsPlatform && (
+                    <>
                 {mountedDrivePath && !driveStatusError ? (
                     <button
                         type="button"
@@ -706,6 +716,8 @@ export function TopBar({
                     >
                         <RefreshCw className={`w-4 h-4 ${driveSyncBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
                     </button>
+                )}
+                    </>
                 )}
                 {settings.proxyEnabled && settings.proxyLiveStateEnabled && (
                     <PremiumBadge

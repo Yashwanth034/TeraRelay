@@ -97,18 +97,12 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
-  "Foundation",
-  "Storage",
-  "Storage_Provider",
   "Win32_Foundation",
-  "Win32_Storage_CloudFilters",
   "Win32_Storage_FileSystem",
-  "Win32_System_CorrelationVector",
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_Threading",
 ] }
-notify = { version = "8.2.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.1"
@@ -137,9 +131,3 @@ grammers-mtsender = { path = "vendor/grammers-mtsender" }
 [patch.crates-io]
 # Preserve uTP APIs while using the fixed ringbuf line.
 librqbit-utp = { path = "vendor/librqbit-utp" }
-
-[package.metadata.tauri.bundle.windows]
-# Embed the WebView2 bootstrapper so the app works on Windows systems
-# where the WebView2 runtime is not pre-installed (fresh installs, servers, etc.)
-webview-install-mode = "embeddir"
-

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AppWindow, ArrowLeft, Loader2, MonitorPlay, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { usePlatform } from '../../../hooks/usePlatform';
 import type { TelegramFile } from '../../../types';
 
 interface ExternalVideoPlayer {
@@ -21,6 +22,7 @@ interface ExternalVideoPlayerDialogProps {
 }
 
 export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalVideoPlayerDialogProps) {
+    const { isDesktop } = usePlatform();
     const [players, setPlayers] = useState<ExternalVideoPlayer[]>([]);
     const [playersLoading, setPlayersLoading] = useState(true);
     const [showOpenWith, setShowOpenWith] = useState(false);
@@ -81,6 +83,8 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                 playerId,
                 messageId: file.id,
                 folderId,
+                fileSize: file.size,
+                logicalFileId: file.logical_file_id,
             });
             toast.success(`Opening in ${playerName}…`);
             onClose();
@@ -99,6 +103,8 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                 appId: app.id,
                 messageId: file.id,
                 folderId,
+                fileSize: file.size,
+                logicalFileId: file.logical_file_id,
             });
             toast.success(`Opening in ${app.name}…`);
             onClose();
@@ -204,18 +210,20 @@ export function ExternalVideoPlayerDialog({ file, folderId, onClose }: ExternalV
                                     {openingId === player.id && <Loader2 className="h-4 w-4 animate-spin text-telegram-subtext" />}
                                 </button>
                             ))}
-                            <button
-                                type="button"
-                                className="tr-modal-option flex w-full items-center gap-3 px-3 py-3 text-left transition-colors disabled:pointer-events-none disabled:opacity-60"
-                                disabled={openingId !== null}
-                                onClick={() => void openWith()}
-                            >
-                                <AppWindow className="h-5 w-5 shrink-0 text-telegram-subtext" />
-                                <span className="min-w-0 flex-1">
-                                    <span className="block text-sm font-medium text-telegram-text">Open with…</span>
-                                    <span className="mt-0.5 block text-xs text-telegram-subtext">Choose another installed video player</span>
-                                </span>
-                            </button>
+                            {isDesktop && (
+                                <button
+                                    type="button"
+                                    className="tr-modal-option flex w-full items-center gap-3 px-3 py-3 text-left transition-colors disabled:pointer-events-none disabled:opacity-60"
+                                    disabled={openingId !== null}
+                                    onClick={() => void openWith()}
+                                >
+                                    <AppWindow className="h-5 w-5 shrink-0 text-telegram-subtext" />
+                                    <span className="min-w-0 flex-1">
+                                        <span className="block text-sm font-medium text-telegram-text">Open with…</span>
+                                        <span className="mt-0.5 block text-xs text-telegram-subtext">Choose another installed video player</span>
+                                    </span>
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>

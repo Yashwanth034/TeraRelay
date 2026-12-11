@@ -100,8 +100,7 @@ pub mod drive_provider_ipc;
 mod drive_restore;
 pub mod drive_storage;
 pub mod drive_stream;
-#[cfg(target_os = "windows")]
-pub mod drive_windows;
+
 pub mod fmp4_remux;
 pub mod mp4_utils;
 pub mod server;
@@ -622,11 +621,9 @@ pub fn run() {
             })?;
             app.manage(drive_state);
 
-            // A filesystem must not depend on the React/WebView lifecycle. Mount
-            // it from the native application lifecycle so Nemo/other programs
-            // can see TeraRelay Drive even while the WebView is reloading. The
-            // existing local metadata remains useful while Telegram reconnects.
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            // Linux FUSE and macOS File Provider are owned by the native
+            // application lifecycle. Windows Explorer Drive is retired.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 match drive_mount::cmd_drive_mount(
                     app.handle().clone(),
@@ -669,9 +666,17 @@ pub fn run() {
                 Err(error) => log::warn!("Native Drive recovery monitor unavailable: {error}"),
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if desktop_background::background_start_requested() {
                 desktop_autostart::start_background_telegram_session(app.handle());
+            }
+            #[cfg(target_os = "windows")]
+            if desktop_background::background_start_requested() {
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(error) = window.hide() {
+                        log::warn!("Could not hide the Windows sign-in Drive window: {error}");
+                    }
+                }
             }
 
             // Remove only video-cache artifacts from a previous process. Active
@@ -849,6 +854,8 @@ pub fn run() {
             commands::cmd_discover_shared_channels_from_storage,
             commands::cmd_drive_get_snapshot,
             commands::cmd_drive_get_channel_file_paths,
+            commands::cmd_drive_repair_imported_channel_folders,
+            commands::cmd_drive_ensure_imported_layout,
             commands::cmd_drive_delete_empty_channel_folder_tree,
             commands::cmd_drive_prepare_folder_upload,
             commands::cmd_drive_move_uploaded_file_to_directory,
@@ -922,9 +929,9 @@ pub fn run() {
             drive_integrity_ledger::cmd_drive_integrity_ledger_start,
             #[cfg(target_os = "linux")]
             drive_integrity_ledger::cmd_drive_integrity_ledger_cancel,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_mount::safe_mode::cmd_drive_safe_mount_status,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             drive_mount::safe_mode::cmd_drive_safe_mount_set,
             #[cfg(target_os = "linux")]
             drive_mount::transfer_center::cmd_drive_transfer_snapshot,

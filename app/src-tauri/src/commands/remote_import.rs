@@ -502,27 +502,31 @@ async fn command_version_diagnostic(path: &Path) -> Result<String, String> {
     };
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         #[cfg(target_os = "linux")]
-        let mut attempts = 0;
-        loop {
-            #[cfg(target_os = "linux")]
-            {
+        {
+            let mut attempts = 0;
+            loop {
                 attempts += 1;
+                let result = tokio::process::Command::new(path)
+                    .arg(version_flag)
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                if let Err(error) = &result {
+                    if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+                break result;
             }
-            let result = tokio::process::Command::new(path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            tokio::process::Command::new(path)
                 .arg(version_flag)
                 .kill_on_drop(true)
                 .output()
-                .await;
-            #[cfg(target_os = "linux")]
-            if let Err(error) = &result {
-                // Linux can briefly retain a writer after engine preparation.
-                // Retry only ETXTBSY; permission and format errors stay visible.
-                if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 3 {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                }
-            }
-            break result;
+                .await
         }
     })
     .await
@@ -1225,10 +1229,30 @@ pub fn sanitize_import_filename(raw: &str) -> String {
     }
     let safe = safe.trim().trim_matches('.').trim().to_string();
     if safe.is_empty() || matches!(safe.as_str(), "." | "..") {
-        "remote-file".to_string()
-    } else {
-        safe
+        return "remote-file".to_string();
     }
+    #[cfg(windows)]
+    {
+        let device_stem = safe
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.'])
+            .to_ascii_uppercase();
+        let reserved_device = matches!(
+            device_stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            matches!(
+                device_stem.strip_prefix(prefix).unwrap_or_default(),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+        if reserved_device {
+            return format!("_{safe}");
+        }
+    }
+    safe
 }
 
 fn safe_segment(raw: &str) -> String {
@@ -3105,6 +3129,29 @@ mod acquisition_tests {
         assert_eq!(sanitize_import_filename("/etc/passwd"), "passwd");
         assert_eq!(sanitize_import_filename(".."), "remote-file");
         assert_eq!(sanitize_import_filename("a/b\\c.zip"), "c.zip");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_import_names_avoid_reserved_device_filenames() {
+        for name in [
+            "CON",
+            "con.mp4",
+            "PRN.txt",
+            "AUX",
+            "NUL.tar.gz",
+            "COM1.log",
+            "COM9",
+            "LPT1.csv",
+            "LPT9",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹.mkv",
+            "LPT².mkv",
+        ] {
+            assert_eq!(sanitize_import_filename(name), format!("_{name}"));
+        }
+        assert_eq!(sanitize_import_filename("CONCERT.mp4"), "CONCERT.mp4");
     }
 
     #[test]

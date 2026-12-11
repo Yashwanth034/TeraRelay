@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { isWindowsPlatform } from '../utils';
 import { validateNativeDriveMountStatus } from '../driveMountStatus';
 import {
   classifyDeviceContinuity,
@@ -49,8 +50,9 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
   const [state, setState] = useState<DeviceContinuityState>(EMPTY_STATE);
   const initialSnapshotRef = useRef<DriveSnapshotLike | null>(null);
   const startupCryptoCheckPendingRef = useRef(true);
+  const windowsImportedLayoutInitializedRef = useRef(false);
   const shouldDetachNativeDriveRef = useRef(false);
-  shouldDetachNativeDriveRef.current = authResolved && !authenticated && !isMobile;
+  shouldDetachNativeDriveRef.current = authResolved && !authenticated && !isMobile && !isWindowsPlatform;
 
   const markDriveUnlocked = useCallback(() => {
     startupCryptoCheckPendingRef.current = false;
@@ -60,6 +62,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
   // Provider recovery must not wait for Telegram metadata sync to finish.
   useEffect(() => {
     if (!authenticated || isMobile) return;
+    if (isWindowsPlatform) return;
     let disposed = false;
     let inFlight = false;
     let pendingRecoveryTicks = 0;
@@ -88,7 +91,7 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
         // handed to native, a later explicit unmount must remain respected.
         // A successfully validated status also clears stale malformed-probe
         // warnings even when the native worker is still recovering.
-        if (status.mounted || status.native_recovery || mountHandedToNative) {
+        if (status.mounted || status.mounting || status.native_recovery || mountHandedToNative) {
           mountHandedToNative = true;
           lastError = null;
           setState(current => current.nativeMountError === null
@@ -155,11 +158,12 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
     if (!authenticated) {
       initialSnapshotRef.current = null;
       startupCryptoCheckPendingRef.current = true;
+      windowsImportedLayoutInitializedRef.current = false;
       setState(EMPTY_STATE);
       // Native Drive is owned by the native application lifecycle, not by the
       // WebView. Only a resolved signed-out state should detach it; transient
       // loading/WebView reload must leave the provider alive.
-      if (authResolved && !isMobile) {
+      if (authResolved && !isMobile && !isWindowsPlatform) {
         void invoke('cmd_drive_unmount').catch(() => {});
       }
       return;
@@ -169,6 +173,53 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
     let syncTimer: number | undefined;
     let removePeriodicVisible = () => {};
     let periodicSyncInFlight = false;
+
+    const repairWindowsChannelFolders = async () => {
+      if (!isWindowsPlatform || disposed) return 0;
+      const restoredFolders = await invoke<number>('cmd_drive_repair_imported_channel_folders');
+      if (restoredFolders > 0 && !disposed) {
+        console.warn(
+          `[Continuity] Restored ${restoredFolders} imported channel folder record(s) hidden by stale deletion markers.`,
+        );
+      }
+      return restoredFolders;
+    };
+
+    const ensureWindowsImportedLayout = async (source: string) => {
+      if (!isWindowsPlatform
+        || windowsImportedLayoutInitializedRef.current
+        || source === 'deferred-playback'
+        || source === 'qa-local'
+        || disposed) return;
+      try {
+        const restoredFolders = await repairWindowsChannelFolders();
+        if (disposed) return;
+
+        if (restoredFolders > 0) {
+          try {
+            const repairSync = validateDriveSyncResult(
+              await invoke<unknown>('cmd_drive_sync_metadata'),
+            );
+            if (disposed) return;
+            publishVerifiedDriveSync(repairSync);
+          } catch (error) {
+            if (!disposed) {
+              console.warn(
+                '[Continuity] Folder visibility repaired locally; remote publication will retry during the next metadata sync:',
+                error,
+              );
+            }
+          }
+        }
+
+        await invoke('cmd_drive_ensure_imported_layout');
+        windowsImportedLayoutInitializedRef.current = true;
+      } catch (error) {
+        if (!disposed) {
+          console.warn('[Continuity] Windows in-app folder index initialization deferred:', error);
+        }
+      }
+    };
 
     const runInitialContinuity = async () => {
       setState(current => ({ ...current, phase: 'restoring', error: null, securityError: null }));
@@ -208,9 +259,23 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
       let syncResult: DriveSyncResultLike | null = null;
       let syncError: unknown = null;
+      if (isWindowsPlatform) {
+        try {
+          // Repair a locally tombstoned imported tree before allowing a dirty
+          // local manifest to be merged back into Telegram.
+          await repairWindowsChannelFolders();
+        } catch (error) {
+          syncError = error;
+          if (!disposed) {
+            console.warn('[Continuity] Windows folder recovery failed; skipping metadata publication until it is safe:', error);
+          }
+        }
+      }
       try {
+        if (syncError) throw syncError;
         syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
         if (!disposed) publishVerifiedDriveSync(syncResult);
+        await ensureWindowsImportedLayout(syncResult.source);
       } catch (error) {
         syncError = error;
         if (!disposed) console.warn('[Continuity] Initial Drive metadata sync deferred:', error);
@@ -280,7 +345,11 @@ export function useDeviceContinuity({ authenticated, authResolved, isMobile }: U
 
       periodicSyncInFlight = true;
       try {
+        await repairWindowsChannelFolders();
+        if (disposed) return;
         const syncResult = validateDriveSyncResult(await invoke<unknown>('cmd_drive_sync_metadata'));
+        if (disposed) return;
+        await ensureWindowsImportedLayout(syncResult.source);
         if (disposed) return;
         publishVerifiedDriveSync(syncResult);
         const after = validateDriveSnapshot(await invoke<unknown>('cmd_drive_get_snapshot'));

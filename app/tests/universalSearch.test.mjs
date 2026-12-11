@@ -7,6 +7,7 @@ import {
   groupUniversalResults,
   normalizeUniversalSearchQuery,
   normalizeUniversalSearchResults,
+  resolveUniversalSearchChannelId,
 } from '../src/universalSearch.ts';
 
 function result(id, name, overrides = {}) {
@@ -18,6 +19,23 @@ function result(id, name, overrides = {}) {
     source: overrides.source ?? 'cache',
   };
 }
+
+test('resolveUniversalSearchChannelId preserves negative Windows shared-view IDs', () => {
+  const [searchResult] = normalizeUniversalSearchResults([{
+    file: { id: 7, name: 'Avatar.mkv', size: 42, folder_id: 42 },
+    channelId: -42,
+    channelName: 'Shared Movies',
+    source: 'cache',
+  }]);
+
+  assert.equal(searchResult.file.folder_id, 42);
+  assert.equal(resolveUniversalSearchChannelId(searchResult.channelId), -42);
+  assert.equal(resolveUniversalSearchChannelId('-42'), -42);
+  assert.equal(resolveUniversalSearchChannelId(42), 42);
+  assert.equal(resolveUniversalSearchChannelId(0), null);
+  assert.equal(resolveUniversalSearchChannelId(null), null);
+  assert.equal(resolveUniversalSearchChannelId('not-a-channel'), null);
+});
 
 test('normalizeUniversalSearchQuery trims surrounding whitespace', () => {
   assert.equal(normalizeUniversalSearchQuery('  avatar  '), 'avatar');

@@ -2986,11 +2986,9 @@ fn has_bulk_imported_tree_tombstone_signature(conn: &sqlite::Connection) -> Resu
     // corruption. The structural guards above (all complete files mapped into
     // the canonical tree and all trashed) remain strict.
     let last_event = last_root.max(last_file);
-    Ok(
-        channel_count >= 10
-            && file_count >= 500
-            && last_event.saturating_sub(first_root) <= 24 * 60 * 60 * 1000,
-    )
+    Ok(channel_count >= 10
+        && file_count >= 500
+        && last_event.saturating_sub(first_root) <= 24 * 60 * 60 * 1000)
 }
 
 fn soft_trash_empty_duplicate_imported_roots(

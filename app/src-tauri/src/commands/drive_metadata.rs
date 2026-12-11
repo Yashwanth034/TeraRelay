@@ -2917,10 +2917,198 @@ pub fn cmd_drive_get_channel_file_paths(
     drive_channel_file_paths(&conn, &logical_id)
 }
 
-/// Recover imported channel folders hidden by an accidental mass-delete
-/// tombstone while their logical files still point at the original directories.
-/// This repairs only directory visibility; file IDs and directory assignments
-/// are never rewritten.
+fn has_bulk_imported_tree_tombstone_signature(conn: &sqlite::Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(
+            "WITH candidates AS (
+                SELECT c.logical_id, r.trashed_at AS root_trashed_at,
+                       COUNT(DISTINCT f.file_id) AS complete_files,
+                       COUNT(DISTINCT e.entry_id) AS entries,
+                       COUNT(DISTINCT CASE WHEN e.trashed_at IS NOT NULL THEN e.entry_id END)
+                           AS trashed_entries,
+                       MIN(e.trashed_at) AS first_entry_trashed_at,
+                       MAX(e.trashed_at) AS last_entry_trashed_at
+                FROM logical_channels c
+                JOIN drive_directories r
+                  ON r.id = 'channel-' || c.logical_id
+                 AND r.parent_id IS NULL
+                 AND r.backing_logical_channel_id = c.logical_id
+                 AND r.trashed_at IS NOT NULL
+                JOIN logical_files f
+                  ON f.logical_channel_id = c.logical_id
+                 AND f.status = 'complete'
+                LEFT JOIN drive_file_entries e ON e.file_id = f.file_id
+                WHERE c.role NOT IN ('drive_storage', 'shared_deleted')
+                GROUP BY c.logical_id, r.trashed_at
+                HAVING complete_files > 0
+                   AND entries = complete_files
+                   AND trashed_entries = complete_files
+            )
+            SELECT COUNT(*) AS channel_count,
+                   COALESCE(SUM(complete_files), 0) AS file_count,
+                   MIN(root_trashed_at) AS first_root_trashed_at,
+                   MAX(root_trashed_at) AS last_root_trashed_at,
+                   MIN(first_entry_trashed_at) AS first_file_trashed_at,
+                   MAX(last_entry_trashed_at) AS last_file_trashed_at
+            FROM candidates",
+        )
+        .map_err(|error: sqlite::Error| error.to_string())?;
+
+    if stmt.next().map_err(|error| error.to_string())? != sqlite::State::Row {
+        return Ok(false);
+    }
+
+    let channel_count = drive_nonnegative_integer(&stmt, "channel_count")?;
+    let file_count = drive_nonnegative_integer(&stmt, "file_count")?;
+    let first_root = drive_nullable_integer(&stmt, "first_root_trashed_at")?;
+    let last_root = drive_nullable_integer(&stmt, "last_root_trashed_at")?;
+    let first_file = drive_nullable_integer(&stmt, "first_file_trashed_at")?;
+    let last_file = drive_nullable_integer(&stmt, "last_file_trashed_at")?;
+
+    let (Some(first_root), Some(last_root), Some(first_file), Some(last_file)) =
+        (first_root, last_root, first_file, last_file)
+    else {
+        return Ok(false);
+    };
+
+    let first_event = first_root.min(first_file);
+    let last_event = last_root.max(last_file);
+
+    Ok(
+        channel_count >= 10
+            && file_count >= 500
+            && last_event.saturating_sub(first_event) <= 60_000,
+    )
+}
+
+fn soft_trash_empty_duplicate_imported_roots(
+    conn: &sqlite::Connection,
+    canonical_root_id: &str,
+    canonical_name: &str,
+    now: i64,
+) -> Result<u32, String> {
+    let mut canonical = conn
+        .prepare(
+            "SELECT trashed_at FROM drive_directories
+             WHERE id = ?1 AND parent_id IS NULL AND trashed_at IS NOT NULL",
+        )
+        .map_err(|error: sqlite::Error| error.to_string())?;
+    canonical
+        .bind((1, canonical_root_id))
+        .map_err(|error| error.to_string())?;
+    if canonical.next().map_err(|error| error.to_string())? != sqlite::State::Row {
+        return Err("Canonical imported root changed before duplicate inspection".into());
+    }
+    let canonical_trashed_at = drive_nullable_integer(&canonical, "trashed_at")?
+        .ok_or("Canonical imported root is no longer in Trash")?;
+    drop(canonical);
+
+    let mut roots = conn
+        .prepare(
+            "SELECT id, name, backing_logical_channel_id, created_at
+             FROM drive_directories
+             WHERE parent_id IS NULL AND trashed_at IS NULL AND id <> ?1",
+        )
+        .map_err(|error: sqlite::Error| error.to_string())?;
+    roots
+        .bind((1, canonical_root_id))
+        .map_err(|error| error.to_string())?;
+
+    let mut duplicates = Vec::new();
+    while let sqlite::State::Row = roots.next().map_err(|error| error.to_string())? {
+        let id = roots
+            .read::<String, _>("id")
+            .map_err(|error| error.to_string())?;
+        let name = roots
+            .read::<String, _>("name")
+            .map_err(|error| error.to_string())?;
+        if portable_name_key(&name) != portable_name_key(canonical_name) {
+            continue;
+        }
+        let backing = drive_nullable_text(&roots, "backing_logical_channel_id")?
+            .ok_or_else(|| format!("Conflicting active root {id} is not a channel import"))?;
+        let created_at = roots
+            .read::<i64, _>("created_at")
+            .map_err(|error| error.to_string())?;
+        if created_at <= canonical_trashed_at {
+            return Err(format!(
+                "Conflicting active root {id} predates the canonical root deletion"
+            ));
+        }
+        if imported_directory_id(&backing) != id {
+            return Err(format!(
+                "Conflicting active root {id} does not have a canonical imported identity"
+            ));
+        }
+        duplicates.push((id, backing));
+    }
+    drop(roots);
+
+    let mut trashed = 0u32;
+    for (id, backing) in duplicates {
+        let mut counts = conn
+            .prepare(
+                "SELECT
+                    (SELECT COUNT(*) FROM drive_directories WHERE parent_id = ?1) AS children,
+                    (SELECT COUNT(*) FROM drive_file_entries WHERE directory_id = ?1) AS legacy_entries,
+                    (SELECT COUNT(*) FROM drive_entries_v2 WHERE directory_id = ?1) AS v2_entries,
+                    (SELECT COUNT(*) FROM drive_deferred_file_entries WHERE directory_id = ?1) AS deferred_entries,
+                    (SELECT COUNT(*) FROM drive_pending_files WHERE directory_id = ?1) AS pending_entries,
+                    (SELECT COUNT(*) FROM drive_symlinks WHERE directory_id = ?1) AS symlinks,
+                    (SELECT COUNT(*) FROM logical_files
+                     WHERE logical_channel_id = ?2) AS logical_files",
+            )
+            .map_err(|error: sqlite::Error| error.to_string())?;
+        counts
+            .bind((1, id.as_str()))
+            .map_err(|error| error.to_string())?;
+        counts
+            .bind((2, backing.as_str()))
+            .map_err(|error| error.to_string())?;
+        if counts.next().map_err(|error| error.to_string())? != sqlite::State::Row {
+            return Err(format!("Could not inspect duplicate channel root {id}"));
+        }
+        let is_empty = [
+            "children",
+            "legacy_entries",
+            "v2_entries",
+            "deferred_entries",
+            "pending_entries",
+            "symlinks",
+            "logical_files",
+        ]
+        .iter()
+        .try_fold(true, |empty, column| {
+            Ok::<bool, String>(empty && drive_nonnegative_integer(&counts, column)? == 0)
+        })?;
+        drop(counts);
+        if !is_empty {
+            return Err(format!(
+                "Conflicting active root {id} contains data; refusing automatic recovery"
+            ));
+        }
+
+        let mut update = conn
+            .prepare(
+                "UPDATE drive_directories
+                 SET trashed_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND trashed_at IS NULL",
+            )
+            .map_err(|error: sqlite::Error| error.to_string())?;
+        update.bind((1, now)).map_err(|error| error.to_string())?;
+        update
+            .bind((2, id.as_str()))
+            .map_err(|error| error.to_string())?;
+        update.next().map_err(|error| error.to_string())?;
+        trashed = trashed.saturating_add(1);
+    }
+
+    Ok(trashed)
+}
+
+/// Recover imported channel folders and legacy file entries hidden by an
+/// accidental mass-delete tombstone while logical files retain their original
+/// directory assignments. Stable IDs and parent mappings are never rewritten.
 fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Result<u32, String> {
     init_drive_schema(conn)?;
     conn.execute("SAVEPOINT repair_imported_channel_folder_tombstones")
@@ -2955,7 +3143,10 @@ fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Resul
         drop(channels);
 
         let mut restored_total = 0u32;
+        let mut restored_files_total = 0u32;
+        let mut retired_duplicate_roots_total = 0u32;
         let now = now_ms();
+        let bulk_tombstone_signature = has_bulk_imported_tree_tombstone_signature(conn)?;
 
         for logical_channel_id in logical_channel_ids {
             let root_id = imported_directory_id(&logical_channel_id);
@@ -3021,48 +3212,98 @@ fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Resul
 
             let mut active_file_directories = HashSet::<String>::new();
             let mut active_file_count = 0u64;
-            let mut file_directories = conn
+            let mut complete_file_entry_count = 0u64;
+            let mut all_file_entries_in_tree = true;
+            let mut trashed_file_entries = Vec::<(String, String, String, i64)>::new();
+
+            let mut complete_files = conn
                 .prepare(
-                    "SELECT e.directory_id, COUNT(*) AS file_count
+                    "SELECT COUNT(*) AS file_count
+                     FROM logical_files
+                     WHERE logical_channel_id = ?1 AND status = 'complete'",
+                )
+                .map_err(|error: sqlite::Error| error.to_string())?;
+            complete_files
+                .bind((1, logical_channel_id.as_str()))
+                .map_err(|error| error.to_string())?;
+            if complete_files.next().map_err(|error| error.to_string())? != sqlite::State::Row {
+                return Err("Could not count complete imported channel files".into());
+            }
+            let logical_complete_file_count =
+                drive_nonnegative_integer(&complete_files, "file_count")?;
+            drop(complete_files);
+
+            let mut file_entries = conn
+                .prepare(
+                    "SELECT e.entry_id, e.directory_id, e.display_name, e.updated_at, e.trashed_at
                      FROM drive_file_entries e
                      JOIN logical_files f ON f.file_id = e.file_id
                      WHERE f.logical_channel_id = ?1
                        AND f.status = 'complete'
-                       AND e.trashed_at IS NULL
-                       AND e.directory_id IS NOT NULL
-                     GROUP BY e.directory_id",
+                     ORDER BY e.entry_id ASC",
                 )
                 .map_err(|error: sqlite::Error| error.to_string())?;
-            file_directories
+            file_entries
                 .bind((1, logical_channel_id.as_str()))
                 .map_err(|error| error.to_string())?;
-            while let sqlite::State::Row =
-                file_directories.next().map_err(|error| error.to_string())?
-            {
-                let directory_id = file_directories
-                    .read::<String, _>("directory_id")
+            while let sqlite::State::Row = file_entries.next().map_err(|error| error.to_string())? {
+                complete_file_entry_count = complete_file_entry_count.saturating_add(1);
+                let entry_id = file_entries
+                    .read::<String, _>("entry_id")
                     .map_err(|error| error.to_string())?;
-                let count = drive_nonnegative_integer(&file_directories, "file_count")?;
-                if folder_ids.contains(&directory_id) {
-                    active_file_count = active_file_count.saturating_add(count);
+                let directory_id = drive_nullable_text(&file_entries, "directory_id")?;
+                let display_name = file_entries
+                    .read::<String, _>("display_name")
+                    .map_err(|error| error.to_string())?;
+                let updated_at = file_entries
+                    .read::<i64, _>("updated_at")
+                    .map_err(|error| error.to_string())?;
+                let trashed_at = drive_nullable_integer(&file_entries, "trashed_at")?;
+
+                let Some(directory_id) = directory_id else {
+                    all_file_entries_in_tree = false;
+                    continue;
+                };
+                if !folder_ids.contains(&directory_id) {
+                    all_file_entries_in_tree = false;
+                    continue;
+                }
+
+                if trashed_at.is_some() {
+                    trashed_file_entries.push((entry_id, directory_id, display_name, updated_at));
+                } else {
+                    active_file_count = active_file_count.saturating_add(1);
                     active_file_directories.insert(directory_id);
                 }
             }
-            drop(file_directories);
+            drop(file_entries);
+
+            let all_complete_file_entries_trashed = logical_complete_file_count > 0
+                && complete_file_entry_count == logical_complete_file_count
+                && all_file_entries_in_tree
+                && trashed_file_entries.len() as u64 == logical_complete_file_count;
 
             let descendant_count = folder_rows.len().saturating_sub(1);
             let trashed_descendant_count = folder_rows
                 .iter()
                 .filter(|folder| folder.depth > 0 && folder.trashed_at.is_some())
                 .count();
+            let all_descendants_trashed = trashed_descendant_count == descendant_count;
+            let root_is_trashed = folder_rows
+                .iter()
+                .any(|folder| folder.depth == 0 && folder.trashed_at.is_some());
 
-            // If every folder below this channel root was tombstoned but live
-            // Telegram files still reference those exact folder IDs, the tree
-            // was deleted by a projection failure, not by a valid empty-folder
-            // delete. Restore the complete tree, including empty sibling folders.
-            let restore_entire_tree = descendant_count > 0
-                && trashed_descendant_count == descendant_count
-                && active_file_count > 0;
+            // Normal recovery uses still-active file placements as evidence.
+            // The bulk path below is deliberately stricter: it only recognizes
+            // a multi-channel, tightly clustered mass tombstone with every
+            // complete logical file still mapped to its original legacy row.
+            let restore_bulk_tombstone = bulk_tombstone_signature
+                && root_is_trashed
+                && all_descendants_trashed
+                && all_complete_file_entries_trashed;
+            let restore_entire_tree =
+                (descendant_count > 0 && all_descendants_trashed && active_file_count > 0)
+                    || restore_bulk_tombstone;
 
             let mut restore_ids = HashSet::<String>::new();
 
@@ -3149,6 +3390,17 @@ fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Resul
                     }
                 }
 
+                if folder.depth == 0 && restore_bulk_tombstone {
+                    retired_duplicate_roots_total = retired_duplicate_roots_total.saturating_add(
+                        soft_trash_empty_duplicate_imported_roots(
+                            conn,
+                            &folder.id,
+                            &folder.name,
+                            now,
+                        )?,
+                    );
+                }
+
                 ensure_name_available(
                     conn,
                     folder.parent_id.as_deref(),
@@ -3172,9 +3424,40 @@ fn repair_imported_channel_folder_tombstones(conn: &sqlite::Connection) -> Resul
                 update.next().map_err(|error| error.to_string())?;
                 restored_total = restored_total.saturating_add(1);
             }
+
+            if restore_bulk_tombstone {
+                for (entry_id, directory_id, display_name, previous_updated_at) in
+                    &trashed_file_entries
+                {
+                    ensure_name_available(
+                        conn,
+                        Some(directory_id),
+                        display_name,
+                        None,
+                        Some(entry_id),
+                        None,
+                    )?;
+
+                    let mut update = conn
+                        .prepare(
+                            "UPDATE drive_file_entries
+                             SET trashed_at = NULL, updated_at = ?1
+                             WHERE entry_id = ?2 AND trashed_at IS NOT NULL",
+                        )
+                        .map_err(|error: sqlite::Error| error.to_string())?;
+                    update
+                        .bind((1, now.max(previous_updated_at.saturating_add(1))))
+                        .map_err(|error| error.to_string())?;
+                    update
+                        .bind((2, entry_id.as_str()))
+                        .map_err(|error| error.to_string())?;
+                    update.next().map_err(|error| error.to_string())?;
+                    restored_files_total = restored_files_total.saturating_add(1);
+                }
+            }
         }
 
-        if restored_total > 0 {
+        if restored_total > 0 || restored_files_total > 0 || retired_duplicate_roots_total > 0 {
             mark_drive_dirty(conn)?;
         }
         Ok(restored_total)
@@ -10296,6 +10579,206 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.next().unwrap(), sqlite::State::Row);
         assert_eq!(remaining.read::<i64, _>(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn repair_imported_channel_folders_recovers_bulk_tombstones_and_empty_duplicate_roots() {
+        let db = memory_db();
+        let mut expected_paths = Vec::new();
+
+        for channel_index in 0..10 {
+            let channel_id = format!("{:032x}", channel_index + 1);
+            let root_id = imported_directory_id(&channel_id);
+            let collection_id = format!("collection-{channel_index}");
+            let season_id = format!("season-{channel_index}");
+            let channel_name = format!("Archive {channel_index}");
+            let has_subfolders = channel_index != 9;
+            let child_directory_rows = if has_subfolders {
+                format!(
+                    ", ('{collection_id}','{root_id}','Collection',NULL,2,900000,900000),
+                       ('{season_id}','{collection_id}','Season 01',NULL,3,900000,900000)"
+                )
+            } else {
+                String::new()
+            };
+            let file_directory_id = if has_subfolders {
+                season_id.as_str()
+            } else {
+                root_id.as_str()
+            };
+
+            db.execute(format!(
+                "INSERT INTO logical_channels
+                 (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+                 VALUES ('{channel_id}', {channel_index}, '{channel_name}', 'owner', 1, 1, 1);
+                 INSERT INTO drive_directories
+                 (id,parent_id,name,backing_logical_channel_id,created_at,updated_at,trashed_at)
+                 VALUES
+                 ('{root_id}',NULL,'{channel_name}','{channel_id}',1,1000000,1000000)
+                 {child_directory_rows};"
+            ))
+            .unwrap();
+
+            for file_index in 0..50 {
+                let file_id = format!("file-{channel_index}-{file_index}");
+                let entry_id = format!("import-{file_id}");
+                let file_name = format!("Episode {file_index:02}.mp4");
+                db.execute(format!(
+                    "INSERT INTO logical_files
+                     (file_id,logical_channel_id,first_message_id,display_name,total_size,
+                      mime_type,chunk_count,whole_sha256,storage_version,created_at,status)
+                     VALUES ('{file_id}','{channel_id}',{},{file_name:?},100,
+                             'video/mp4',1,NULL,1,1,'complete');
+                     INSERT INTO drive_file_entries
+                     (entry_id,file_id,directory_id,display_name,created_at,updated_at,trashed_at,
+                      encryption_version,plaintext_size,crypto_id)
+                     VALUES ('{entry_id}','{file_id}','{file_directory_id}',{file_name:?},
+                             1,1000000,1000000,0,100,NULL);",
+                    1000 + channel_index * 50 + file_index,
+                ))
+                .unwrap();
+            }
+
+            expected_paths.push((
+                channel_id,
+                collection_id,
+                season_id,
+                channel_name,
+                has_subfolders,
+            ));
+        }
+
+        let mut duplicate_roots = Vec::new();
+        let mut duplicate_channels = Vec::new();
+        for duplicate_index in 0..4 {
+            let duplicate_channel_id = format!("{:032x}", 100 + duplicate_index);
+            let duplicate_root_id = imported_directory_id(&duplicate_channel_id);
+            let duplicate_name = format!("Archive {duplicate_index}");
+            db.execute(format!(
+                "INSERT INTO logical_channels
+                 (logical_id,backing_channel_id,name,role,storage_version,created_at,joined_at)
+                 VALUES ('{duplicate_channel_id}', {}, 'Duplicate Archive', 'owner', 1, 2, 2);
+                 INSERT INTO drive_directories
+                 (id,parent_id,name,backing_logical_channel_id,created_at,updated_at,trashed_at)
+                 VALUES ('{duplicate_root_id}',NULL,'{duplicate_name}',
+                         '{duplicate_channel_id}',1100000,1100000,NULL);",
+                2000 + duplicate_index,
+            ))
+            .unwrap();
+            duplicate_roots.push(duplicate_root_id);
+            duplicate_channels.push(duplicate_channel_id);
+        }
+
+        assert!(has_bulk_imported_tree_tombstone_signature(&db).unwrap());
+        let stale_remote_manifest = build_manifest(&db).unwrap();
+        assert_eq!(repair_imported_channel_folder_tombstones(&db).unwrap(), 28);
+
+        let mut restored_files = db
+            .prepare("SELECT COUNT(*) FROM drive_file_entries WHERE trashed_at IS NULL")
+            .unwrap();
+        assert_eq!(restored_files.next().unwrap(), sqlite::State::Row);
+        assert_eq!(restored_files.read::<i64, _>(0).unwrap(), 500);
+
+        for (channel_id, collection_id, season_id, _, has_subfolders) in &expected_paths {
+            let paths = drive_channel_file_paths(&db, channel_id).unwrap();
+            if *has_subfolders {
+                assert_eq!(
+                    paths.directories,
+                    vec!["Collection".to_string(), "Collection/Season 01".to_string()]
+                );
+                assert_eq!(paths.file_paths.len(), 50);
+                let mut parents = db
+                    .prepare(format!(
+                        "SELECT parent_id FROM drive_directories WHERE id='{season_id}'"
+                    ))
+                    .unwrap();
+                assert_eq!(parents.next().unwrap(), sqlite::State::Row);
+                assert_eq!(
+                    parents.read::<String, _>(0).unwrap(),
+                    *collection_id,
+                    "folder parent IDs must remain unchanged"
+                );
+            } else {
+                assert!(paths.directories.is_empty());
+                assert!(paths.file_paths.is_empty());
+                let root_id = imported_directory_id(channel_id);
+                let mut root_entries = db
+                    .prepare(format!(
+                        "SELECT COUNT(*) FROM drive_file_entries
+                         WHERE directory_id='{root_id}' AND trashed_at IS NULL"
+                    ))
+                    .unwrap();
+                assert_eq!(root_entries.next().unwrap(), sqlite::State::Row);
+                assert_eq!(root_entries.read::<i64, _>(0).unwrap(), 50);
+            }
+        }
+
+        let restored_local_manifest = build_manifest(&db).unwrap();
+        validate_manifest(&restored_local_manifest).unwrap();
+        let merged_manifest =
+            merge_drive_manifests(&restored_local_manifest, &stale_remote_manifest).unwrap();
+        validate_manifest(&merged_manifest).unwrap();
+        assert_eq!(
+            merged_manifest
+                .directories
+                .iter()
+                .filter(|directory| {
+                    expected_paths.iter().any(
+                        |(channel_id, collection_id, season_id, _, has_subfolders)| {
+                            directory.id == imported_directory_id(channel_id)
+                                || (*has_subfolders
+                                    && (directory.id == *collection_id
+                                        || directory.id == *season_id))
+                        },
+                    ) && directory.trashed_at.is_none()
+                })
+                .count(),
+            28,
+            "real manifest merge must preserve every restored folder over stale tombstones"
+        );
+        assert_eq!(
+            merged_manifest
+                .entries
+                .iter()
+                .filter(|entry| entry.trashed_at.is_none())
+                .count(),
+            500,
+            "real manifest merge must preserve all restored file entries"
+        );
+
+        for (duplicate_root_id, duplicate_channel_id) in
+            duplicate_roots.iter().zip(&duplicate_channels)
+        {
+            let mut duplicate_root = db
+                .prepare(format!(
+                    "SELECT trashed_at FROM drive_directories WHERE id='{duplicate_root_id}'"
+                ))
+                .unwrap();
+            assert_eq!(duplicate_root.next().unwrap(), sqlite::State::Row);
+            assert!(duplicate_root.read::<i64, _>(0).unwrap() > 0);
+
+            let mut duplicate_channel = db
+                .prepare(format!(
+                    "SELECT COUNT(*) FROM logical_channels WHERE logical_id='{duplicate_channel_id}'"
+                ))
+                .unwrap();
+            assert_eq!(duplicate_channel.next().unwrap(), sqlite::State::Row);
+            assert_eq!(duplicate_channel.read::<i64, _>(0).unwrap(), 1);
+
+            assert!(merged_manifest.directories.iter().any(|directory| {
+                directory.id == *duplicate_root_id && directory.trashed_at.is_some()
+            }));
+        }
+
+        let mut unchanged_files = db.prepare("SELECT COUNT(*) FROM logical_files").unwrap();
+        assert_eq!(unchanged_files.next().unwrap(), sqlite::State::Row);
+        assert_eq!(unchanged_files.read::<i64, _>(0).unwrap(), 500);
+
+        assert_eq!(
+            repair_imported_channel_folder_tombstones(&db).unwrap(),
+            0,
+            "bulk recovery must be idempotent"
+        );
     }
 
     #[test]

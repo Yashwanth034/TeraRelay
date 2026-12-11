@@ -41,6 +41,14 @@ export function canRunUniversalSearch(value: string): boolean {
     return normalizeUniversalSearchQuery(value).length >= 3;
 }
 
+export function resolveUniversalSearchChannelId(
+    channelId: number | string | null | undefined,
+): number | null {
+    if (channelId === null || channelId === undefined) return null;
+    const resolved = typeof channelId === 'number' ? channelId : Number(channelId);
+    return Number.isSafeInteger(resolved) && resolved !== 0 ? resolved : null;
+}
+
 export function normalizeUniversalSearchResults(
     payloads: UniversalSearchResultPayload[] | null | undefined,
 ): UniversalSearchResult[] {

@@ -52,7 +52,7 @@ import { useFileDownload } from '../../hooks/useFileDownload';
 import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import { useSettings } from '../../context/SettingsContext';
 import { useConfirm } from '../../context/ConfirmContext';
-import type { UniversalSearchResult } from '../../universalSearch';
+import { resolveUniversalSearchChannelId, type UniversalSearchResult } from '../../universalSearch';
 import {
     isPosterFetchableVideo,
     mediaClientKey,
@@ -842,20 +842,22 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         result: UniversalSearchResult,
         action: 'locate' | 'addVersion',
     ) => {
+        const resultChannelId = resolveUniversalSearchChannelId(result.channelId);
         if (result.kind === 'folder' || !result.file) {
             // Folder results don't have a file target to locate/add as version.
-            if (result.channelId !== null && result.channelId !== undefined) {
-                const folderId = typeof result.channelId === 'number' ? result.channelId : Number(result.channelId);
-                if (Number.isSafeInteger(folderId) && folderId > 0) {
-                    setShowUniversalSearch(false);
-                    setActiveFolderId(folderId);
-                }
+            if (resultChannelId !== null) {
+                setShowUniversalSearch(false);
+                setActiveFolderId(resultChannelId);
             }
             return;
         }
-        const folderId = result.file.folder_id
-            ?? (typeof result.channelId === 'number' ? result.channelId : Number(result.channelId));
-        if (!Number.isSafeInteger(folderId) || folderId <= 0) return;
+        // Locate must use the channel/view that produced the search result.
+        // On Windows shared channels this is the negative view ID, not the
+        // positive Telegram storage peer ID stored on the file metadata.
+        const folderId = action === 'locate'
+            ? resultChannelId
+            : result.file.folder_id ?? resultChannelId;
+        if (typeof folderId !== 'number' || !Number.isSafeInteger(folderId) || folderId === 0) return;
 
         if (action === 'addVersion' && folders.find(folder => folder.id === folderId)?.role === 'member') {
             toast.info('Version stacks can only be changed by the channel owner.');

@@ -8131,6 +8131,18 @@ fn parse_universal_search_cache_key(key: &str) -> Option<Option<i64>> {
     }
 }
 
+fn universal_search_result_channel_id(
+    listing_folder_id: Option<i64>,
+    file_folder_id: Option<i64>,
+    use_listing_scope: bool,
+) -> Option<i64> {
+    if use_listing_scope {
+        listing_folder_id
+    } else {
+        file_folder_id
+    }
+}
+
 type UniversalSearchChannelMetadata = (HashMap<i64, String>, HashMap<String, String>, HashSet<i64>);
 
 fn universal_search_channel_metadata(
@@ -8233,7 +8245,15 @@ fn universal_search_cached_results(
             {
                 continue;
             }
-            let channel_id = file.folder_id;
+            // Windows shared-channel listings are cached under their negative
+            // view ID, while each Telegram file still carries the positive
+            // physical storage-channel ID. Locate must return the selected
+            // listing scope so the UI reopens the same shared view.
+            let channel_id = universal_search_result_channel_id(
+                key_folder,
+                file.folder_id,
+                cfg!(target_os = "windows"),
+            );
             let channel_name = match channel_id {
                 Some(id) => channel_names
                     .get(&id)
@@ -11882,6 +11902,26 @@ mod universal_search_tests {
         ] {
             assert_eq!(parse_universal_search_cache_key(key), None, "key: {key}");
         }
+    }
+
+    #[test]
+    fn windows_universal_search_preserves_shared_view_channel_identity() {
+        assert_eq!(
+            universal_search_result_channel_id(Some(-42), Some(42), true),
+            Some(-42),
+        );
+        assert_eq!(
+            universal_search_result_channel_id(Some(42), Some(42), true),
+            Some(42),
+        );
+    }
+
+    #[test]
+    fn non_windows_universal_search_keeps_existing_file_channel_identity() {
+        assert_eq!(
+            universal_search_result_channel_id(Some(-42), Some(42), false),
+            Some(42),
+        );
     }
 
     #[test]

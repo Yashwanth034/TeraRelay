@@ -11803,7 +11803,10 @@ mod universal_search_tests {
         let mut file = file_with_id(id, "result.mkv");
         file.logical_file_id = Some(identity.to_string());
         UniversalSearchResult {
-            file,
+            kind: "file".to_string(),
+            file: Some(file),
+            folder_id: None,
+            folder_name: None,
             channel_id: Some(7),
             channel_name: "Movies".to_string(),
             folder_path: None,
@@ -11927,7 +11930,7 @@ mod universal_search_tests {
         let results = universal_search_cached_results(&db, Some(1001), "avatar").unwrap();
         let names = results
             .iter()
-            .map(|result| result.file.name.as_str())
+            .filter_map(|result| result.file.as_ref().map(|f| f.name.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(
             names,
@@ -12020,7 +12023,7 @@ mod universal_search_tests {
     fn universal_search_finalize_drops_live_duplicate_of_cached_file() {
         let cached = result(1, "logical-a", "cache");
         let mut live = result(1, "unused", "telegram");
-        live.file.logical_file_id = None;
+        if let Some(file) = live.file.as_mut() { file.logical_file_id = None; }
         let other = result(2, "logical-b", "telegram");
         let finalized = universal_search_finalize(vec![cached, live, other]);
         assert_eq!(finalized.len(), 2);

@@ -8337,7 +8337,9 @@ fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<Universal
     for result in results {
         let channel = result.channel_id.unwrap_or_default();
         if result.kind == "folder" {
-            let Some(folder_id) = result.folder_id.clone() else { continue; };
+            let Some(folder_id) = result.folder_id.clone() else {
+                continue;
+            };
             let key = format!("folder:{channel}:{folder_id}");
             if !seen.insert(key) {
                 continue;
@@ -8345,20 +8347,17 @@ fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<Universal
             deduped.push(result);
             continue;
         }
-        let Some(file) = result.file.as_ref() else { continue; };
+        let Some(file) = result.file.as_ref() else {
+            continue;
+        };
         let logical_id = file.logical_file_id.clone();
-        let identity = logical_id
-            .clone()
-            .unwrap_or_else(|| file.id.to_string());
+        let identity = logical_id.clone().unwrap_or_else(|| file.id.to_string());
         let id_key = format!("id:{channel}:{identity}");
         // A cached copy carries a stable logical ID while the same Telegram
         // message from live search only has its message ID. Only a result
         // without a logical ID checks the content key, so distinct cached files
         // that happen to share a name/size are never collapsed.
-        let content_key = format!(
-            "content:{channel}:{}:{}",
-            file.name, file.size
-        );
+        let content_key = format!("content:{channel}:{}:{}", file.name, file.size);
         if seen.contains(&id_key) || (logical_id.is_none() && seen.contains(&content_key)) {
             continue;
         }
@@ -12021,7 +12020,9 @@ mod universal_search_tests {
     fn universal_search_finalize_drops_live_duplicate_of_cached_file() {
         let cached = result(1, "logical-a", "cache");
         let mut live = result(1, "unused", "telegram");
-        if let Some(file) = live.file.as_mut() { file.logical_file_id = None; }
+        if let Some(file) = live.file.as_mut() {
+            file.logical_file_id = None;
+        }
         let other = result(2, "logical-b", "telegram");
         let finalized = universal_search_finalize(vec![cached, live, other]);
         assert_eq!(finalized.len(), 2);

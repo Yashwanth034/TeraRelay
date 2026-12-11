@@ -2462,6 +2462,15 @@ pub fn drive_snapshot(conn: &sqlite::Connection) -> Result<DriveSnapshot, String
     #[cfg(test)]
     DRIVE_SNAPSHOT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     init_drive_schema(conn)?;
+    #[cfg(target_os = "windows")]
+    {
+        // Windows-only self-heal: recover the known mass-tombstone/import-root
+        // corruption before projecting. Idempotent and no-op unless the strict
+        // bulk signature matches. Do not run on Linux.
+        if let Err(error) = repair_imported_channel_folder_tombstones(conn) {
+            log::warn!("Drive snapshot: skipped Windows tombstone repair: {error}");
+        }
+    }
     let (revision, dirty) = state_row(conn)?;
     let directories = load_directories(conn)?;
 
@@ -2965,19 +2974,22 @@ fn has_bulk_imported_tree_tombstone_signature(conn: &sqlite::Connection) -> Resu
     let first_file = drive_nullable_integer(&stmt, "first_file_trashed_at")?;
     let last_file = drive_nullable_integer(&stmt, "last_file_trashed_at")?;
 
-    let (Some(first_root), Some(last_root), Some(first_file), Some(last_file)) =
+    let (Some(first_root), Some(last_root), Some(_first_file), Some(last_file)) =
         (first_root, last_root, first_file, last_file)
     else {
         return Ok(false);
     };
 
-    let first_event = first_root.min(first_file);
+    // Use the root tombstone window as the mass-event signal. Some file entries
+    // may have been trashed in an earlier related batch; requiring every file
+    // tombstone to fall inside the same 60s window misses real multi-batch
+    // corruption. The structural guards above (all complete files mapped into
+    // the canonical tree and all trashed) remain strict.
     let last_event = last_root.max(last_file);
-
     Ok(
         channel_count >= 10
             && file_count >= 500
-            && last_event.saturating_sub(first_event) <= 60_000,
+            && last_event.saturating_sub(first_root) <= 24 * 60 * 60 * 1000,
     )
 }
 

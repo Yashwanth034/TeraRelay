@@ -311,7 +311,6 @@ export function ChannelFeed({
             : folderContainsMessage(entry.folder, locateRequest.fileId));
         if (targetIndex < 0) return;
 
-        processedLocateRequestRef.current = locateRequest.requestId;
         scrollState.current.followNewest = false;
         setHighlightedFileId(locateRequest.fileId);
 
@@ -334,6 +333,7 @@ export function ChannelFeed({
             const target = content.querySelector<HTMLElement>(selector);
             if (!target) return false;
             target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            processedLocateRequestRef.current = locateRequest.requestId;
             return true;
         };
 
@@ -342,7 +342,10 @@ export function ChannelFeed({
             if (scrollToTarget()) observer.disconnect();
         });
         observer.observe(content, { childList: true, subtree: true });
-        const timeout = window.setTimeout(() => observer.disconnect(), 10000);
+        const timeout = window.setTimeout(() => {
+            observer.disconnect();
+            processedLocateRequestRef.current = locateRequest.requestId;
+        }, 10000);
         return () => {
             observer.disconnect();
             window.clearTimeout(timeout);

@@ -825,6 +825,15 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const handleUniversalSearchSelect = (result: UniversalSearchResult) => {
         setShowUniversalSearch(false);
         setSelectedIds([]);
+        if (result.kind === 'folder') {
+            // Folder result: open the folder's channel context when available.
+            if (result.channelId !== null && result.channelId !== undefined) {
+                const folderId = typeof result.channelId === 'number' ? result.channelId : Number(result.channelId);
+                if (Number.isSafeInteger(folderId) && folderId > 0) setActiveFolderId(folderId);
+            }
+            return;
+        }
+        if (!result.file) return;
         setActiveFolderId(result.file.folder_id ?? null);
         handlePreview(result.file, [result.file]);
     };
@@ -833,6 +842,17 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         result: UniversalSearchResult,
         action: 'locate' | 'addVersion',
     ) => {
+        if (result.kind === 'folder' || !result.file) {
+            // Folder results don't have a file target to locate/add as version.
+            if (result.channelId !== null && result.channelId !== undefined) {
+                const folderId = typeof result.channelId === 'number' ? result.channelId : Number(result.channelId);
+                if (Number.isSafeInteger(folderId) && folderId > 0) {
+                    setShowUniversalSearch(false);
+                    setActiveFolderId(folderId);
+                }
+            }
+            return;
+        }
         const folderId = result.file.folder_id
             ?? (typeof result.channelId === 'number' ? result.channelId : Number(result.channelId));
         if (!Number.isSafeInteger(folderId) || folderId <= 0) return;

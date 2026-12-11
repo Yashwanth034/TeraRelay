@@ -8069,11 +8069,19 @@ pub async fn cmd_search_global(
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UniversalSearchResult {
-    file: FileMetadata,
+    #[serde(default = "universal_search_kind_file")]
+    kind: String,
+    file: Option<FileMetadata>,
+    folder_id: Option<String>,
+    folder_name: Option<String>,
     channel_id: Option<i64>,
     channel_name: String,
     folder_path: Option<String>,
     source: &'static str,
+}
+
+fn universal_search_kind_file() -> String {
+    "file".to_string()
 }
 
 #[derive(Serialize)]
@@ -8245,15 +8253,83 @@ fn universal_search_cached_results(
                 .or_else(|| paths.get(&file.id.to_string()).cloned());
             if universal_search_matches(&file, folder_path.as_deref(), &channel_name, query) {
                 results.push(UniversalSearchResult {
-                    file,
+                    kind: "file".to_string(),
+                    file: Some(file),
+                    folder_id: None,
+                    folder_name: None,
                     channel_id,
-                    channel_name,
+                    channel_name: channel_name.clone(),
                     folder_path,
                     source: "cache",
                 });
             }
         }
     }
+
+    // Also match folder names (so searching "Game of Thrones" shows the folder,
+    // not random files inside it). Read-only query over active drive directories.
+    let mut folder_stmt = conn
+        .prepare(
+            "SELECT d.id, d.name, d.parent_id, d.backing_logical_channel_id, lc.name AS channel_name, lc.backing_channel_id
+             FROM drive_directories d
+             LEFT JOIN logical_channels lc ON lc.logical_id = d.backing_logical_channel_id
+             WHERE d.trashed_at IS NULL",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut dirs: HashMap<String, (String, Option<String>, Option<String>, Option<String>, Option<i64>)> = HashMap::new();
+    while folder_stmt.next().map_err(|error| error.to_string())? == sqlite::State::Row {
+        let id = folder_stmt.read::<String, _>("id").map_err(|error| error.to_string())?;
+        let name = folder_stmt.read::<String, _>("name").map_err(|error| error.to_string())?;
+        let parent_id = folder_stmt.read::<Option<String>, _>("parent_id").map_err(|error| error.to_string())?;
+        let backing_logical = folder_stmt.read::<Option<String>, _>("backing_logical_channel_id").map_err(|error| error.to_string())?;
+        let ch_name = folder_stmt.read::<Option<String>, _>("channel_name").map_err(|error| error.to_string())?;
+        let backing_channel_id = folder_stmt.read::<Option<i64>, _>("backing_channel_id").map_err(|error| error.to_string())?;
+        dirs.insert(id, (name, parent_id, backing_logical.or(ch_name), None, backing_channel_id));
+    }
+    drop(folder_stmt);
+    // build display paths
+    let dir_names: HashMap<String, String> = dirs.iter().map(|(id,(name,_,_,_,_))| (id.clone(), name.clone())).collect();
+    let dir_parents: HashMap<String, Option<String>> = dirs.iter().map(|(id,(_,p,_,_,_))| (id.clone(), p.clone())).collect();
+    let mut dir_paths: HashMap<String, String> = HashMap::new();
+    for id in dir_names.keys() {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = Some(id.clone());
+        let mut guard = 0;
+        while let Some(c) = cur {
+            if guard > 64 { break; }
+            guard += 1;
+            if let Some(n) = dir_names.get(&c) { parts.push(n.clone()); }
+            cur = dir_parents.get(&c).cloned().flatten();
+        }
+        parts.reverse();
+        dir_paths.insert(id.clone(), parts.join(" / "));
+    }
+    let needle = query.trim().to_lowercase();
+    for (id, (name, _parent, _logical, _x, backing_channel_id)) in &dirs {
+        let path = dir_paths.get(id).cloned();
+        let name_match = name.to_lowercase().contains(&needle);
+        let path_match = path.as_deref().unwrap_or("").to_lowercase().contains(&needle);
+        if !name_match && !path_match { continue; }
+        let channel_id = *backing_channel_id;
+        if channel_id.is_some_and(|cid| !known_folders.contains(&cid)) {
+            // allow drive-only folders without backing channel in personal context
+            if channel_id.is_some() { continue; }
+        }
+        let channel_name = channel_id
+            .and_then(|cid| channel_names.get(&cid).cloned())
+            .unwrap_or_else(|| "TeraRelay folder".to_string());
+        results.push(UniversalSearchResult {
+            kind: "folder".to_string(),
+            file: None,
+            folder_id: Some(id.clone()),
+            folder_name: Some(name.clone()),
+            channel_id,
+            channel_name,
+            folder_path: path,
+            source: "cache",
+        });
+    }
+
     Ok(results)
 }
 
@@ -8262,10 +8338,20 @@ fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<Universal
     let mut deduped = Vec::new();
     for result in results {
         let channel = result.channel_id.unwrap_or_default();
-        let logical_id = result.file.logical_file_id.clone();
+        if result.kind == "folder" {
+            let Some(folder_id) = result.folder_id.clone() else { continue; };
+            let key = format!("folder:{channel}:{folder_id}");
+            if !seen.insert(key) {
+                continue;
+            }
+            deduped.push(result);
+            continue;
+        }
+        let Some(file) = result.file.as_ref() else { continue; };
+        let logical_id = file.logical_file_id.clone();
         let identity = logical_id
             .clone()
-            .unwrap_or_else(|| result.file.id.to_string());
+            .unwrap_or_else(|| file.id.to_string());
         let id_key = format!("id:{channel}:{identity}");
         // A cached copy carries a stable logical ID while the same Telegram
         // message from live search only has its message ID. Only a result
@@ -8273,7 +8359,7 @@ fn universal_search_dedupe(results: Vec<UniversalSearchResult>) -> Vec<Universal
         // that happen to share a name/size are never collapsed.
         let content_key = format!(
             "content:{channel}:{}:{}",
-            result.file.name, result.file.size
+            file.name, file.size
         );
         if seen.contains(&id_key) || (logical_id.is_none() && seen.contains(&content_key)) {
             continue;

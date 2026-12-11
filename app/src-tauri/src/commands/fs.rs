@@ -8274,7 +8274,8 @@ fn universal_search_cached_results(
          LEFT JOIN logical_channels lc ON lc.logical_id = d.backing_logical_channel_id
          WHERE d.trashed_at IS NULL",
     ) {
-        let mut dirs: HashMap<String, (String, Option<String>, Option<String>, Option<String>, Option<i64>)> = HashMap::new();
+        type DirRow = (String, Option<String>, Option<String>, Option<String>, Option<i64>);
+        let mut dirs: HashMap<String, DirRow> = HashMap::new();
         while folder_stmt.next().unwrap_or(sqlite::State::Done) == sqlite::State::Row {
             let id = match folder_stmt.read::<String, _>("id") { Ok(v) => v, Err(_) => continue };
             let name = match folder_stmt.read::<String, _>("name") { Ok(v) => v, Err(_) => continue };
@@ -8308,8 +8309,8 @@ fn universal_search_cached_results(
             let path_match = path.as_deref().unwrap_or("").to_lowercase().contains(&needle);
             if !name_match && !path_match { continue; }
             let channel_id = *backing_channel_id;
-            if channel_id.is_some_and(|cid| !known_folders.contains(&cid)) {
-                if channel_id.is_some() { continue; }
+            if channel_id.is_some_and(|cid| !known_folders.contains(&cid)) && channel_id.is_some() {
+                continue;
             }
             let channel_name = channel_id
                 .and_then(|cid| channel_names.get(&cid).cloned())

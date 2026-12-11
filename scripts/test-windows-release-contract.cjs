@@ -24,12 +24,15 @@ assert.match(release, /WINDOWS_CERTIFICATE:\s*\$\{\{\s*secrets\.WINDOWS_CERTIFIC
 assert.match(release, /WINDOWS_CERTIFICATE_PASSWORD:\s*\$\{\{\s*secrets\.WINDOWS_CERTIFICATE_PASSWORD\s*\}\}/);
 assert.match(release, /WINDOWS_RELEASE_ACCEPTED:\s*\$\{\{\s*vars\.WINDOWS_RELEASE_ACCEPTED\s*\}\}/);
 assert.match(release, /target\["name"\] == "Linux x64"/);
-assert.match(release, /target\["name"\] == "Windows x64" and windows_ready and windows_release_accepted/);
-assert.match(release, /windows_release_accepted=\$windows_release_accepted/);
+assert.match(release, /assert any\(target\["name"\] == "Windows x64" for target in include\), "Windows release target must remain enabled"/);
+assert.match(release, /if target\["name"\] in \("Linux x64", "Windows x64"\)/);
+assert.match(release, /Windows x64: enabled \(unsigned build; SmartScreen\/Unknown Publisher warnings expected until a code-signing certificate is configured\)/);
 assert.match(release, /Configure and validate Windows code signing/);
 assert.match(release, /sign-windows-helpers\.ps1/);
 assert.match(release, /verify-windows-release-signatures\.ps1/);
 assert.match(release, /TERARELAY_WINDOWS_SIGNING_THUMBPRINT/);
+assert.match(release, /name: Authenticode-sign unsigned Remote Import helpers\s+if: matrix\.platform == 'windows-latest' && needs\.release-capabilities\.outputs\.windows_ready == 'true'/);
+assert.match(release, /name: Verify Windows application, helpers, NSIS installer and RFC 3161 timestamps\s+if: matrix\.platform == 'windows-latest' && needs\.release-capabilities\.outputs\.windows_ready == 'true'/);
 assert.match(ci, /signed_windows_preview:/);
 assert.match(ci, /Configure signed Windows QA preview/);
 assert.match(ci, /Build signed Windows QA preview bundle/);

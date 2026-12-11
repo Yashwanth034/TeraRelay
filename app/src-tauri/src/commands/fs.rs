@@ -8069,7 +8069,6 @@ pub async fn cmd_search_global(
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UniversalSearchResult {
-    #[serde(default = "universal_search_kind_file")]
     kind: String,
     file: Option<FileMetadata>,
     folder_id: Option<String>,
@@ -8078,10 +8077,6 @@ pub struct UniversalSearchResult {
     channel_name: String,
     folder_path: Option<String>,
     source: &'static str,
-}
-
-fn universal_search_kind_file() -> String {
-    "file".to_string()
 }
 
 #[derive(Serialize)]
